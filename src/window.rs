@@ -1803,6 +1803,16 @@ impl Window {
             };
             (finger, coords)
         }
+        fn queue_binding_changes(window: &mut Window, changes: Vec<crate::button_bind::MarkerTouch>) {
+            for change in changes {
+                let touch = HashMap::from([bound_button_touch(window, change)]);
+                window.event_queue.push_back(match change.action {
+                    crate::button_bind::MarkerAction::Down => Event::TouchesDown(touch),
+                    crate::button_bind::MarkerAction::Move => Event::TouchesMove(touch),
+                    crate::button_bind::MarkerAction::Up => Event::TouchesUp(touch),
+                });
+            }
+        }
         fn transform_virt_accel_coords(window: &Window, (in_x, in_y): (i32, i32)) -> (f32, f32) {
             let coords = window.mouse_drawable_coords((in_x, in_y));
             let (x, y) = geometry::normalize_viewport_coords(coords, window.viewport());
@@ -1841,6 +1851,7 @@ impl Window {
         // The pads are analogue: they take the sticks themselves, not edges.
         let pad_changes =
             crate::button_bind::pads_move(axis_inputs.sticks, self.last_poll_dt);
+        queue_binding_changes(self, pad_changes);
         let mut controller_updated = false;
         // event_pump doesn't have a method to peek on events
         // so, we keep track of an unconsumed one from a previous loop iteration
@@ -1892,6 +1903,24 @@ impl Window {
                 }
             }
 
+            if matches!(event, E::Window { win_event: sdl2::event::WindowEvent::FocusLost, .. }) {
+                for binding in std::mem::take(&mut self.held_bindings) {
+                    if let Some(changes) = crate::button_bind::binding_event(binding, false) {
+                        queue_binding_changes(self, changes);
+                    }
+                }
+            }
+            if let E::MouseMotion { which, xrel, yrel, .. } = event {
+                if which != u32::MAX && self.held_bindings.contains(&Binding::Mouse(MouseButton::Right)) {
+                    let (dx, dy) = self.mouse_drawable_coords((xrel, yrel));
+                    let (_, _, width, height) = self.viewport();
+                    let delta = (dx / width.max(1) as f32, dy / height.max(1) as f32);
+                    if let Some(changes) = crate::button_bind::mouse_look_motion(delta) {
+                        queue_binding_changes(self, changes);
+                        continue;
+                    }
+                }
+            }
             let input = match event {
                 E::KeyDown { scancode: Some(key), repeat, .. } => {
                     if repeat && self.held_bindings.contains(&Binding::Key(key)) {
@@ -1917,14 +1946,7 @@ impl Window {
                         } else {
                             self.held_bindings.retain(|held| *held != binding);
                         }
-                        for change in changes.into_iter().flatten() {
-                            let touch = HashMap::from([bound_button_touch(self, change)]);
-                            self.event_queue.push_back(match change.action {
-                                crate::button_bind::MarkerAction::Down => Event::TouchesDown(touch),
-                                crate::button_bind::MarkerAction::Move => Event::TouchesMove(touch),
-                                crate::button_bind::MarkerAction::Up => Event::TouchesUp(touch),
-                            });
-                        }
+                        queue_binding_changes(self, changes.unwrap_or_default());
                         continue;
                     }
                 }
@@ -2586,19 +2608,6 @@ impl Window {
                     });
                 }
             }
-        }
-        // The movement pads' swipes.
-        for change in pad_changes {
-            let touch = bound_button_touch(self, change);
-            self.event_queue.push_back(match change.action {
-                crate::button_bind::MarkerAction::Down => {
-                    Event::TouchesDown(HashMap::from([touch]))
-                }
-                crate::button_bind::MarkerAction::Move => {
-                    Event::TouchesMove(HashMap::from([touch]))
-                }
-                crate::button_bind::MarkerAction::Up => Event::TouchesUp(HashMap::from([touch])),
-            });
         }
         // Marker touches the overlay still owes the guest: the Up of a
         // marker that went away while its button was held, and the Move of a

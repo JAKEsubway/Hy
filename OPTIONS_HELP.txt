@@ -476,6 +476,10 @@ Other options:
         The bindings are saved per app in HyperHLE_button_bindings.txt, so
         they survive a restart.
 
+        Circle uses WASD for movement. Cross uses the arrow keys. With Camera
+        enabled, hold the right mouse button and drag to look around. A key
+        or mouse button assigned to a marker controls that marker first.
+
         Every face button, D-pad direction, shoulder and trigger can be
         bound, and so can each of the eight stick directions: pushing the
         left stick left lights up a marker bound to LeftStickLeft, and
