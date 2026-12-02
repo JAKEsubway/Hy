@@ -476,7 +476,9 @@ Other options:
         The bindings are saved per app in HyperHLE_button_bindings.txt, so
         they survive a restart.
 
-        Circle uses WASD for movement. Cross uses the arrow keys. With Camera
+        WASD slides the Circle touch from the centre to the rim in about
+        60 ms and holds it there while the key is down. Cross uses the arrow
+        keys. With Camera
         enabled, hold the right mouse button and drag to look around. A key
         or mouse button assigned to a marker controls that marker first.
 

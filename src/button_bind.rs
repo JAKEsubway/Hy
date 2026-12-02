@@ -85,6 +85,8 @@ const MOVE_EPSILON: f32 = 0.02;
 /// thumb never leaves the glass doing that; lifting the finger there makes the
 /// game stop the character until the stick is released.
 const PAD_RELEASE_DELAY: f32 = 0.12;
+/// Time for a WASD swipe from the centre to the rim.
+const KEY_SWIPE_SECONDS: f32 = 0.06;
 
 // Camera ("look") mode.
 /// How fast a fully pushed right stick drags the look finger, in fractions of
@@ -514,6 +516,7 @@ struct Ui {
     /// sets. The cross pad follows this and ignores the sticks entirely.
     dpad: u8,
     keyboard_dirs: [u8; PAD_COUNT],
+    circle_key_target: Option<usize>,
     mouse_look: bool,
     /// Camera mode: the right stick drags a finger across the middle of the
     /// screen instead of driving the cross pad. This is the look-around
@@ -564,6 +567,7 @@ impl Ui {
             pad_press_moved: false,
             dpad: 0,
             keyboard_dirs: [0; PAD_COUNT],
+            circle_key_target: None,
             mouse_look: false,
             look: false,
             look_at: LOOK_CENTRE,
@@ -736,9 +740,29 @@ fn pads_move_inner(ui: &mut Ui, sticks: [f32; 4], dt: f32) -> Vec<MarkerTouch> {
                 .is_some_and(|input| matches!(input, Binding::Gamepad(b) if CIRCLE_DIRECTION_BUTTONS.contains(&b)))
         });
         let (axis, push) = stick_axis(sticks, 0);
-        if ui.keyboard_dirs[index] != 0 {
-            let axis = dpad_dir(ui.keyboard_dirs[index]).map(|d| PAD_DIRECTIONS_8[d]);
-            apply_pad_push(&mut ui.pads[index], axis.unwrap_or_default(), if axis.is_some() { 1.0 } else { 0.0 }, dt, &mut changes);
+        if let Some(direction) = ui.circle_key_target {
+            let pad = &mut ui.pads[index];
+            let target = PAD_DIRECTIONS_8[direction];
+            let dx = target.0 - pad.axis.0;
+            let dy = target.1 - pad.axis.1;
+            let distance = dx.hypot(dy);
+            // Even a slow poll must deliver an intermediate touch position.
+            let step = (dt / KEY_SWIPE_SECONDS).clamp(0.0, 0.5);
+            if distance > 0.0 && step > 0.0 {
+                pad.axis = if distance <= step {
+                    target
+                } else {
+                    (pad.axis.0 + dx * step / distance, pad.axis.1 + dy * step / distance)
+                };
+                pad.push = pad.axis.0.hypot(pad.axis.1).min(1.0);
+                changes.push(pad_touch_at(pad, PadAction::Move));
+            }
+            pad.rest = 0.0;
+            if ui.keyboard_dirs[index] == 0 && pad.axis == target {
+                ui.circle_key_target = None;
+            }
+        } else if ui.keyboard_dirs[index] != 0 {
+            apply_pad_push(&mut ui.pads[index], (0.0, 0.0), 0.0, dt, &mut changes);
         } else if taken {
             ui.pads[index].axis = axis;
             ui.pads[index].push = push;
@@ -1133,6 +1157,7 @@ pub fn init(enabled: bool, app_id: Option<&str>) {
     ];
     ui.pad_press_moved = false;
     ui.keyboard_dirs = [0; PAD_COUNT];
+    ui.circle_key_target = None;
     ui.mouse_look = false;
     ui.dpad = 0;
     ui.look = false;
@@ -1445,6 +1470,9 @@ fn toggle_pad(ui: &mut Ui, index: usize) {
     let pad = &mut ui.pads[index];
     pad.enabled = !pad.enabled;
     ui.keyboard_dirs[index] = 0;
+    if index == PadKind::Circle.pad() {
+        ui.circle_key_target = None;
+    }
     if !pad.enabled && pad.kind == PadKind::Cross {
         // The cross is the D-pad's reader; with it off nothing would clear the
         // bits, and switching it back on would resurrect a direction.
@@ -1581,7 +1609,17 @@ fn apply_input(ui: &mut Ui, button: Binding, pressed: bool) -> Option<Vec<Marker
         let dir = dpad_dir(ui.keyboard_dirs[index] | (ui.dpad & !dpad_claimed(ui)));
         apply_pad_direction(&mut ui.pads[index], dir, 0.0, &mut changes);
     } else if let Some(dir) = dpad_dir(ui.keyboard_dirs[index]) {
-        apply_pad_push(&mut ui.pads[index], PAD_DIRECTIONS_8[dir], 1.0, 0.0, &mut changes);
+        ui.circle_key_target = Some(dir);
+        let pad = &mut ui.pads[index];
+        if !pad.touching {
+            pad.axis = (0.0, 0.0);
+            pad.push = 0.0;
+            pad.touching = true;
+            changes.push(pad_touch_at(pad, PadAction::Down));
+        }
+        pad.rest = 0.0;
+    } else if ui.keyboard_dirs[index] != 0 {
+        ui.circle_key_target = None;
     }
     Some(changes)
 }
@@ -2634,6 +2672,27 @@ mod tests {
             assert_eq!(apply_input(&mut ui, binding, true).unwrap()[0].action, MarkerAction::Down);
             assert_eq!(apply_input(&mut ui, binding, false).unwrap()[0].action, MarkerAction::Up);
         }
+    }
+
+    #[test]
+    fn a_short_wasd_tap_swipes_from_the_centre_through_intermediate_positions() {
+        let mut ui = Ui::new();
+        ui.enabled = true;
+        ui.pads[0].enabled = true;
+        let w = Binding::Key(sdl2::keyboard::Scancode::W);
+        let down = apply_input(&mut ui, w, true).unwrap();
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].action, MarkerAction::Down);
+        assert_eq!(down[0].position, (ui.pads[0].cx, ui.pads[0].cy));
+        apply_input(&mut ui, w, false).unwrap();
+        let mid = pads_move_inner(&mut ui, [0.0; 4], 0.1);
+        let end = pads_move_inner(&mut ui, [0.0; 4], 0.1);
+        assert_eq!(mid[0].action, MarkerAction::Move);
+        assert_eq!(end[0].action, MarkerAction::Move);
+        assert!(down[0].position.1 > mid[0].position.1 && mid[0].position.1 > end[0].position.1);
+        assert_eq!(ui.pads[0].push, 1.0);
+        assert!(pads_move_inner(&mut ui, [0.0; 4], 0.1).is_empty());
+        assert_eq!(pads_move_inner(&mut ui, [0.0; 4], 0.1)[0].action, MarkerAction::Up);
     }
 
     #[test]
