@@ -518,6 +518,7 @@ struct Ui {
     keyboard_dirs: [u8; PAD_COUNT],
     circle_key_target: Option<usize>,
     mouse_look: bool,
+    mouse_free: bool,
     /// Camera mode: the right stick drags a finger across the middle of the
     /// screen instead of driving the cross pad. This is the look-around
     /// gesture mobile games use, and it needs a finger that keeps travelling,
@@ -569,6 +570,7 @@ impl Ui {
             keyboard_dirs: [0; PAD_COUNT],
             circle_key_target: None,
             mouse_look: false,
+            mouse_free: false,
             look: false,
             look_at: LOOK_CENTRE,
             look_touching: false,
@@ -810,9 +812,10 @@ fn pads_move_inner(ui: &mut Ui, sticks: [f32; 4], dt: f32) -> Vec<MarkerTouch> {
 /// box the finger is lifted and put back in the middle, so a long turn is just
 /// a held stick. Letting go lifts the finger.
 fn look_move(ui: &mut Ui, sticks: [f32; 4], dt: f32, changes: &mut Vec<MarkerTouch>) {
-    if !ui.look || ui.mouse_look {
+    if !ui.look || (ui.mouse_look && sticks[2].abs().max(sticks[3].abs()) <= LOOK_DEADZONE) {
         return;
     }
+    ui.mouse_look = false;
     let (x, y) = (sticks[2], sticks[3]);
     let pushed = x.abs().max(y.abs()) > LOOK_DEADZONE;
     if !pushed {
@@ -1159,6 +1162,7 @@ pub fn init(enabled: bool, app_id: Option<&str>) {
     ui.keyboard_dirs = [0; PAD_COUNT];
     ui.circle_key_target = None;
     ui.mouse_look = false;
+    ui.mouse_free = false;
     ui.dpad = 0;
     ui.look = false;
     ui.hidden = false;
@@ -1584,17 +1588,6 @@ fn apply_input(ui: &mut Ui, button: Binding, pressed: bool) -> Option<Vec<Marker
         Binding::Key(Right) => (1, 2),
         Binding::Key(Down) => (1, 4),
         Binding::Key(Left) => (1, 8),
-        Binding::Mouse(sdl2::mouse::MouseButton::Right) if ui.look && (pressed || ui.mouse_look) => {
-            ui.mouse_look = pressed;
-            if pressed && !ui.look_touching {
-                ui.look_at = LOOK_CENTRE;
-                changes.push(look_touch(ui.look_at, MarkerAction::Down));
-            } else if !pressed && ui.look_touching {
-                changes.push(look_touch(ui.look_at, MarkerAction::Up));
-            }
-            ui.look_touching = pressed;
-            return Some(changes);
-        }
         _ => return None,
     };
     if !ui.pads[index].enabled {
@@ -1624,15 +1617,57 @@ fn apply_input(ui: &mut Ui, button: Binding, pressed: bool) -> Option<Vec<Marker
     Some(changes)
 }
 
-pub fn mouse_look_motion(delta: (f32, f32)) -> Option<Vec<MarkerTouch>> {
-    let mut ui = UI.lock().ok()?;
-    if !ui.mouse_look {
-        return None;
-    }
-    let mut changes = Vec::new();
-    move_look(&mut ui, delta, &mut changes);
-    Some(changes)
+pub fn camera_requests_mouse() -> bool {
+    UI.lock().is_ok_and(|ui| ui.enabled && ui.look && !ui.mouse_free)
+}
 
+fn free_camera_mouse(ui: &mut Ui, free: bool) -> Option<MarkerTouch> {
+    ui.mouse_free = free;
+    if free && std::mem::take(&mut ui.mouse_look) && std::mem::take(&mut ui.look_touching) {
+        return Some(look_touch(ui.look_at, MarkerAction::Up));
+    }
+    None
+}
+
+pub fn unlock_camera_mouse() {
+    if let Ok(mut ui) = UI.lock() {
+        if let Some(up) = free_camera_mouse(&mut ui, true) {
+            queue_change(up);
+        }
+    }
+}
+
+pub fn camera_lock_key(pressed: bool, repeat: bool) -> bool {
+    let Ok(mut ui) = UI.lock() else { return false };
+    if !ui.enabled || !ui.look {
+        return false;
+    }
+    if pressed && !repeat {
+        let free = !ui.mouse_free;
+        if let Some(up) = free_camera_mouse(&mut ui, free) {
+            queue_change(up);
+        }
+    }
+    true
+}
+
+fn mouse_look_inner(ui: &mut Ui, delta: (f32, f32)) -> Vec<MarkerTouch> {
+    let mut changes = Vec::new();
+    if !ui.enabled || !ui.look || ui.mouse_free || delta == (0.0, 0.0) {
+        return changes;
+    }
+    ui.mouse_look = true;
+    if !ui.look_touching {
+        ui.look_touching = true;
+        ui.look_at = LOOK_CENTRE;
+        changes.push(look_touch(ui.look_at, MarkerAction::Down));
+    }
+    move_look(ui, delta, &mut changes);
+    changes
+}
+
+pub fn mouse_look_motion(delta: (f32, f32)) -> Vec<MarkerTouch> {
+    UI.lock().map_or_else(|_| Vec::new(), |mut ui| mouse_look_inner(&mut ui, delta))
 }
 
 /// Takes the oldest change (from a deletion or a drag) the guest has not
@@ -1878,9 +1913,9 @@ unsafe fn build_scene(
                 }
                 W_LOOK => (
                     if ui.look {
-                        "CAMERA RMB: ON".to_string()
+                        "CAMERA F8: ON".to_string()
                     } else {
-                        "CAMERA RMB: OFF".to_string()
+                        "CAMERA F8: OFF".to_string()
                     },
                     COL_ROW,
                 ),
@@ -2487,6 +2522,7 @@ fn touch_up_inner_abs(ui: &mut Ui, abs: (f32, f32), viewport: (u32, u32, u32, u3
         W_LOOK => {
             if hit {
                 ui.look = !ui.look;
+                ui.mouse_free = false;
                 ui.mouse_look = false;
                 // Turning the camera off must not leave a finger down.
                 if !ui.look && std::mem::replace(&mut ui.look_touching, false) {
@@ -2703,18 +2739,22 @@ mod tests {
         ui.pads[0].enabled = true;
         ui.pads[1].enabled = true;
         ui.look = true;
-        for input in [Binding::Key(Scancode::W), Binding::Key(Scancode::Left),
-                      Binding::Mouse(MouseButton::Right)] {
+        for input in [Binding::Key(Scancode::W), Binding::Key(Scancode::Left)] {
             let changes = apply_input(&mut ui, input, true).unwrap();
             assert!(changes.iter().any(|c| c.action == MarkerAction::Down));
         }
+        assert!(apply_input(&mut ui, Binding::Mouse(MouseButton::Right), true).is_none());
+        let motion = mouse_look_inner(&mut ui, (0.02, -0.01));
+        assert_eq!(motion[0].action, MarkerAction::Down);
+        assert_eq!(motion[1].action, MarkerAction::Move);
         pads_move_inner(&mut ui, [0.0; 4], 0.05);
         assert!(ui.pads[0].touching && ui.pads[1].touching && ui.look_touching);
         let mut changes = Vec::new();
         move_look(&mut ui, (0.02, -0.01), &mut changes);
         assert_eq!(changes[0].action, MarkerAction::Move);
-        let release = apply_input(&mut ui, Binding::Mouse(MouseButton::Right), false).unwrap();
-        assert_eq!(release[0].action, MarkerAction::Up);
+        assert_eq!(free_camera_mouse(&mut ui, true).unwrap().action, MarkerAction::Up);
+        assert!(!ui.look_touching);
+        assert!(mouse_look_inner(&mut ui, (0.1, 0.1)).is_empty());
         for key in [Scancode::W, Scancode::Left] {
             apply_input(&mut ui, Binding::Key(key), false).unwrap();
         }

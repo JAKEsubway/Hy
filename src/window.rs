@@ -1059,6 +1059,7 @@ pub struct Window {
     /// Turns the sticks and triggers into button presses for "Bind buttons".
     bind_axis_tracker: crate::button_bind::AxisTracker,
     held_bindings: Vec<crate::button_bind::Binding>,
+    camera_mouse_locked: bool,
     _sensor_ctx: sdl2::SensorSubsystem,
     accelerometer: Option<sdl2::sensor::Sensor>,
     gyroscope: Option<sdl2::sensor::Sensor>,
@@ -1496,6 +1497,7 @@ impl Window {
             stick_active: false,
             bind_axis_tracker: crate::button_bind::AxisTracker::default(),
             held_bindings: Vec::new(),
+            camera_mouse_locked: false,
             _sensor_ctx: sensor_ctx,
             accelerometer,
             gyroscope,
@@ -1852,6 +1854,18 @@ impl Window {
         let pad_changes =
             crate::button_bind::pads_move(axis_inputs.sticks, self.last_poll_dt);
         queue_binding_changes(self, pad_changes);
+        fn sync_mouse_lock(window: &mut Window) {
+            let wanted = crate::button_bind::camera_requests_mouse() && window.window.has_input_focus();
+            if window.camera_mouse_locked != wanted {
+                let mouse = window._sdl_ctx.mouse();
+                mouse.set_relative_mouse_mode(wanted);
+                window.camera_mouse_locked = mouse.relative_mouse_mode();
+                if wanted && !window.camera_mouse_locked {
+                    crate::button_bind::unlock_camera_mouse();
+                }
+            }
+        }
+        sync_mouse_lock(self);
         let mut controller_updated = false;
         // event_pump doesn't have a method to peek on events
         // so, we keep track of an unconsumed one from a previous loop iteration
@@ -1890,20 +1904,32 @@ impl Window {
             }
 
             use crate::button_bind::Binding;
-            if let E::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } = event {
-                let abs_coords = self.mouse_drawable_coords((x, y));
-                if crate::quick_menu::touch_down(abs_coords, self.viewport()) {
+            if let E::KeyDown { scancode: Some(sdl2::keyboard::Scancode::F8), repeat, .. }
+                | E::KeyUp { scancode: Some(sdl2::keyboard::Scancode::F8), repeat, .. } = event
+            {
+                if crate::button_bind::camera_lock_key(matches!(event, E::KeyDown { .. }), repeat) {
+                    sync_mouse_lock(self);
                     continue;
                 }
-                if crate::button_bind::touch_down(abs_coords, self.viewport()) {
-                    continue;
-                }
-                if crate::trainer_ui::touch_down(abs_coords, self.viewport()) {
-                    continue;
+            }
+            if let E::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, which, .. } = event {
+                if !self.camera_mouse_locked || which == u32::MAX {
+                    let abs_coords = self.mouse_drawable_coords((x, y));
+                    if crate::quick_menu::touch_down(abs_coords, self.viewport()) {
+                        continue;
+                    }
+                    if crate::button_bind::touch_down(abs_coords, self.viewport()) {
+                        continue;
+                    }
+                    if crate::trainer_ui::touch_down(abs_coords, self.viewport()) {
+                        continue;
+                    }
                 }
             }
 
             if matches!(event, E::Window { win_event: sdl2::event::WindowEvent::FocusLost, .. }) {
+                crate::button_bind::unlock_camera_mouse();
+                sync_mouse_lock(self);
                 for binding in std::mem::take(&mut self.held_bindings) {
                     if let Some(changes) = crate::button_bind::binding_event(binding, false) {
                         queue_binding_changes(self, changes);
@@ -1911,14 +1937,12 @@ impl Window {
                 }
             }
             if let E::MouseMotion { which, xrel, yrel, .. } = event {
-                if which != u32::MAX && self.held_bindings.contains(&Binding::Mouse(MouseButton::Right)) {
+                if which != u32::MAX && self.camera_mouse_locked {
                     let (dx, dy) = self.mouse_drawable_coords((xrel, yrel));
                     let (_, _, width, height) = self.viewport();
                     let delta = (dx / width.max(1) as f32, dy / height.max(1) as f32);
-                    if let Some(changes) = crate::button_bind::mouse_look_motion(delta) {
-                        queue_binding_changes(self, changes);
-                        continue;
-                    }
+                    queue_binding_changes(self, crate::button_bind::mouse_look_motion(delta));
+                    continue;
                 }
             }
             let input = match event {
@@ -1950,6 +1974,12 @@ impl Window {
                         continue;
                     }
                 }
+            }
+
+            if self.camera_mouse_locked && matches!(event,
+                E::MouseButtonDown { which, .. } | E::MouseButtonUp { which, .. } if which != u32::MAX
+            ) {
+                continue;
             }
 
             // Virtual accelerometer
