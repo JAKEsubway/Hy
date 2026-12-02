@@ -1058,6 +1058,7 @@ pub struct Window {
     stick_active: bool,
     /// Turns the sticks and triggers into button presses for "Bind buttons".
     bind_axis_tracker: crate::button_bind::AxisTracker,
+    held_bindings: Vec<crate::button_bind::Binding>,
     _sensor_ctx: sdl2::SensorSubsystem,
     accelerometer: Option<sdl2::sensor::Sensor>,
     gyroscope: Option<sdl2::sensor::Sensor>,
@@ -1494,6 +1495,7 @@ impl Window {
             },
             stick_active: false,
             bind_axis_tracker: crate::button_bind::AxisTracker::default(),
+            held_bindings: Vec::new(),
             _sensor_ctx: sensor_ctx,
             accelerometer,
             gyroscope,
@@ -1876,6 +1878,58 @@ impl Window {
                 self.presentation_revision = self.presentation_revision.wrapping_add(1);
             }
 
+            use crate::button_bind::Binding;
+            if let E::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } = event {
+                let abs_coords = self.mouse_drawable_coords((x, y));
+                if crate::quick_menu::touch_down(abs_coords, self.viewport()) {
+                    continue;
+                }
+                if crate::button_bind::touch_down(abs_coords, self.viewport()) {
+                    continue;
+                }
+                if crate::trainer_ui::touch_down(abs_coords, self.viewport()) {
+                    continue;
+                }
+            }
+
+            let input = match event {
+                E::KeyDown { scancode: Some(key), repeat, .. } => {
+                    if repeat && self.held_bindings.contains(&Binding::Key(key)) {
+                        continue;
+                    }
+                    (!repeat).then_some((Binding::Key(key), true))
+                }
+                E::KeyUp { scancode: Some(key), .. } => Some((Binding::Key(key), false)),
+                E::MouseButtonDown { mouse_btn, which, .. }
+                | E::MouseButtonUp { mouse_btn, which, .. }
+                    if which != u32::MAX && mouse_btn != MouseButton::Unknown =>
+                {
+                    Some((Binding::Mouse(mouse_btn), matches!(event, E::MouseButtonDown { .. })))
+                }
+                _ => None,
+            };
+            if let Some((binding, pressed)) = input {
+                if pressed || self.held_bindings.contains(&binding) {
+                    let changes = crate::button_bind::binding_event(binding, pressed);
+                    if changes.is_some() || !pressed {
+                        if pressed {
+                            self.held_bindings.push(binding);
+                        } else {
+                            self.held_bindings.retain(|held| *held != binding);
+                        }
+                        for change in changes.into_iter().flatten() {
+                            let touch = HashMap::from([bound_button_touch(self, change)]);
+                            self.event_queue.push_back(match change.action {
+                                crate::button_bind::MarkerAction::Down => Event::TouchesDown(touch),
+                                crate::button_bind::MarkerAction::Move => Event::TouchesMove(touch),
+                                crate::button_bind::MarkerAction::Up => Event::TouchesUp(touch),
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
+
             // Virtual accelerometer
             match event {
                 E::MouseButtonDown {
@@ -1890,7 +1944,7 @@ impl Window {
                 E::MouseMotion {
                     x, y, mousestate, ..
                 } => {
-                    if mousestate.right() {
+                    if mousestate.right() && !self.held_bindings.contains(&Binding::Mouse(MouseButton::Right)) {
                         let (x, y) = transform_virt_accel_coords(self, (x, y));
                         self.virtual_accelerometer_last = Some((x, y, true));
                     }
@@ -1920,15 +1974,6 @@ impl Window {
                     ..
                 } => {
                     let abs_coords = self.mouse_drawable_coords((x, y));
-                    if crate::quick_menu::touch_down(abs_coords, self.viewport()) {
-                        continue;
-                    }
-                    if crate::button_bind::touch_down(abs_coords, self.viewport()) {
-                        continue;
-                    }
-                    if crate::trainer_ui::touch_down(abs_coords, self.viewport()) {
-                        continue;
-                    }
                     let coords = transform_input_coords(self, abs_coords, false);
                     log_dbg!("MouseButtonDown x {}, y {}, coords {:?}", x, y, coords);
                     if crate::env_flag_cached!("TOUCHHLE_TRACE_TOUCHES") {
@@ -1939,6 +1984,9 @@ impl Window {
                 E::MouseMotion {
                     x, y, mousestate, ..
                 } if mousestate.left() => {
+                    if self.held_bindings.contains(&Binding::Mouse(MouseButton::Left)) {
+                        continue;
+                    }
                     let abs_coords = self.mouse_drawable_coords((x, y));
                     if crate::quick_menu::touch_motion(abs_coords, self.viewport()) {
                         continue;
