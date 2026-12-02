@@ -326,10 +326,8 @@ jobs:
       name: Extract Gradle  
       run: 7z -ogradle x gradle-8.11.1-bin.zip  
 
-    - uses: android-actions/setup-android@v3
-
     - name: Install Android NDK r25c
-      run: sdkmanager --install "ndk;25.2.9519653"
+      run: '"$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;25.2.9519653"'
 
     - name: Generate local.properties file  
       run: echo 'sdk.dir='$ANDROID_SDK_ROOT > android/local.properties  
