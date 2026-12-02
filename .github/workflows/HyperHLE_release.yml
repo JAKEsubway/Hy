@@ -326,23 +326,8 @@ jobs:
       name: Extract Gradle  
       run: 7z -ogradle x gradle-8.11.1-bin.zip  
 
-    - name: Try to get a cached copy of Android NDK  
-      id: cache-android-ndk  
-      uses: actions/cache@main
-      with:  
-        path: android-ndk  
-        key: android-ndk-r25c  
-
-    - if: ${{ steps.cache-android-ndk.outputs.cache-hit != 'true' }}  
-      name: Download Android NDK  
-      run: curl -L -o android-ndk-r25c-linux.zip "https://dl.google.com/android/repository/android-ndk-r25c-linux.zip"  
-
-    - if: ${{ steps.cache-android-ndk.outputs.cache-hit != 'true' }}  
-      name: Extract Android NDK  
-      run: 7z -oandroid-ndk -snld x android-ndk-r25c-linux.zip  
-
-    - name: Link Android NDK  
-      run: ln -s $PWD'/android-ndk/android-ndk-r25c' $ANDROID_SDK_ROOT'/ndk/25.2.9519653'  
+    - name: Install Android NDK r25c
+      run: sdkmanager --install "ndk;25.2.9519653"
 
     - name: Generate local.properties file  
       run: echo 'sdk.dir='$ANDROID_SDK_ROOT > android/local.properties  
@@ -423,7 +408,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sdk: ${{ fromJSON(inputs.capture_interface && '["iphoneos","iphonesimulator"]' || '["iphoneos"]') }}
+        sdk: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["iphoneos","iphonesimulator"]' || '["iphoneos"]') }}
     runs-on: ${{ inputs.capture_interface && 'macos-15-intel' || 'macos-latest' }}
     env:
       HYPERHLE_VERSION: ${{ needs.check-hyperhle-release.outputs.should_release == 'true' && needs.check-hyperhle-release.outputs.version || '' }}
@@ -538,12 +523,22 @@ jobs:
           path: dist/HyperHLE-iOS-trollstore-permanent-jit.ipa
           archive: false
 
-      - name: Capture the native iOS host
+      - name: Package simulator app
         if: matrix.sdk == 'iphonesimulator'
+        run: ditto -c -k --keepParent build/host-iphonesimulator/Build/Products/Release-iphonesimulator/HyperHLE.app HyperHLE-iOS-simulator.zip
+
+      - uses: actions/upload-artifact@main
+        if: matrix.sdk == 'iphonesimulator'
+        with:
+          path: HyperHLE-iOS-simulator.zip
+          archive: false
+
+      - name: Capture the native iOS host
+        if: matrix.sdk == 'iphonesimulator' && inputs.capture_interface
         run: bash dev-scripts/interface/ios.sh ui-capture/ios
 
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && matrix.sdk == 'iphonesimulator' }}
+        if: ${{ !cancelled() && matrix.sdk == 'iphonesimulator' && inputs.capture_interface }}
         with:
           name: Native-iOS-screenshots
           path: ui-capture/ios
