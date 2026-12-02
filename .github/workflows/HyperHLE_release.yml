@@ -306,7 +306,10 @@ jobs:
       run: tar xzvf "cmake-3.31.6-linux-x86_64.tar.gz" -C vendor && mv vendor/cmake-3.31.6-linux-x86_64 vendor/cmake  
 
     - name: Install AArch64 Android Rust toolchain  
-      run: rustup target add aarch64-linux-android  
+      # rust-sdl2 and the Gradle plugin expect the classic Cargo deps layout.
+      run: |
+        rustup toolchain install 1.94.0 --profile minimal --target aarch64-linux-android
+        rustup override set 1.94.0
 
     - name: Install cargo-ndk  
       run: cargo install cargo-ndk@3.5.4  
