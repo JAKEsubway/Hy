@@ -1521,6 +1521,11 @@ fn clear_markers(ui: &mut Ui) {
     save(ui);
 }
 
+/// A physical left click assigns the selected marker before overlay hit-testing.
+pub fn waiting_for_binding() -> bool {
+    UI.lock().is_ok_and(|ui| ui.enabled && ui.bind_target.is_some())
+}
+
 /// Runs a gamepad button event through the overlay. `Some(..)` means the
 /// event belongs to the overlay (the returned changes may be empty, e.g.
 /// when the press was consumed by binding a marker), `None` means the normal
@@ -1533,10 +1538,13 @@ fn apply_input(ui: &mut Ui, button: Binding, pressed: bool) -> Option<Vec<Marker
         if let Some(index) = ui.bind_target.take() {
             if index < ui.markers.len() {
                 release_marker(ui, index);
-                let marker = &mut ui.markers[index];
-                marker.button = Some(button);
+                if button == Binding::Key(sdl2::keyboard::Scancode::Delete) {
+                    ui.markers.remove(index);
+                } else {
+                    ui.markers[index].button = Some(button);
+                    ui.just_bound = Some(button);
+                }
             }
-            ui.just_bound = Some(button);
             save(ui);
             return Some(Vec::new());
         }
@@ -1905,17 +1913,17 @@ unsafe fn build_scene(
             };
             let (label, color) = match *id {
                 W_ADD => ("ADD BUTTON".to_string(), COL_ACCENT),
-                W_ADD_CIRCLE => (format!("CIRCLE WASD: {}", on_off(&ui.pads[0])), COL_ROW),
-                W_ADD_CROSS => (format!("CROSS ARROWS: {}", on_off(&ui.pads[1])), COL_ROW),
+                W_ADD_CIRCLE => (format!("CIRCLE: {}", on_off(&ui.pads[0])), COL_ROW),
+                W_ADD_CROSS => (format!("CROSS: {}", on_off(&ui.pads[1])), COL_ROW),
                 W_REACH_CIRCLE | W_REACH_CROSS => {
                     let index = if *id == W_REACH_CIRCLE { 0 } else { 1 };
                     (reach_label(&ui.pads[index]), COL_ROW)
                 }
                 W_LOOK => (
                     if ui.look {
-                        "CAMERA F8: ON".to_string()
+                        "CAMERA: ON".to_string()
                     } else {
-                        "CAMERA F8: OFF".to_string()
+                        "CAMERA: OFF".to_string()
                     },
                     COL_ROW,
                 ),
@@ -1935,9 +1943,9 @@ unsafe fn build_scene(
         }
         let hint = menu.hint;
         for (line, text) in [
-            "KEY / MOUSE / PAD",
-            "DRAG: MOVE",
-            "TAP ARMED: DELETE",
+            "TAP TO BIND KEY / MOUSE / PAD",
+            "DRAG: MOVE   DEL: DELETE SELECTED",
+            "WASD: CIRCLE   ARROWS: CROSS   F8: LOCK",
         ]
         .iter()
         .enumerate()
@@ -1947,7 +1955,7 @@ unsafe fn build_scene(
                 text,
                 hint.x,
                 hint.y + line as f32 * 11.0 * s,
-                9.0 * s,
+                (9.0 * s).min(hint.w / (text.len() as f32 * 0.65)),
                 COL_TEXT_DIM,
             );
         }
@@ -2838,6 +2846,23 @@ mod tests {
         assert!((ui.markers[0].x - 300.0 / 480.0).abs() < 0.01);
         assert!((ui.markers[0].y - 200.0 / 320.0).abs() < 0.01);
         // A drag must not arm the marker for binding.
+        assert_eq!(ui.bind_target, None);
+    }
+
+    #[test]
+    fn a_selected_marker_accepts_left_click_and_delete_only_removes_the_selection() {
+        let mut ui = ui_with_marker(0.5, 0.5);
+        ui.markers.push(Marker::new(1, 0.25, 0.25));
+        let left = Binding::Mouse(sdl2::mouse::MouseButton::Left);
+        let delete = Binding::Key(sdl2::keyboard::Scancode::Delete);
+        tap(&mut ui, (240.0, 160.0), VIEWPORT);
+        assert!(apply_input(&mut ui, left, true).unwrap().is_empty());
+        assert_eq!(ui.markers[0].button, Some(left));
+        assert!(apply_input(&mut ui, delete, true).is_none());
+        tap(&mut ui, (240.0, 160.0), VIEWPORT);
+        assert!(apply_input(&mut ui, delete, true).unwrap().is_empty());
+        assert_eq!(ui.markers.len(), 1);
+        assert_eq!(ui.markers[0].id, 1);
         assert_eq!(ui.bind_target, None);
     }
 

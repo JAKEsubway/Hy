@@ -468,9 +468,10 @@ Other options:
         centre of the screen opens a menu where on-screen buttons can be
         added. Drag a button into position and tap it to select it. Press a
         keyboard key, mouse button or gamepad button to bind it. To bind the
-        left mouse button, click outside the overlay controls. Holding the
+        left mouse button, click again anywhere, including on the marker. Holding the
         bound input touches the marker's position until you release it.
-        Tap a selected marker again to remove it, or use "Clear all" to
+        Press Delete to remove the selected marker. On a touchscreen, tap
+        the selected marker again to remove it. Use "Clear all" to
         remove every marker for this app.
 
         The bindings are saved per app in HyperHLE_button_bindings.txt, so

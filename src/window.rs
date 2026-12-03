@@ -1913,7 +1913,9 @@ impl Window {
                 }
             }
             if let E::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, which, .. } = event {
-                if !self.camera_mouse_locked || which == u32::MAX {
+                if which == u32::MAX
+                    || (!self.camera_mouse_locked && !crate::button_bind::waiting_for_binding())
+                {
                     let abs_coords = self.mouse_drawable_coords((x, y));
                     if crate::quick_menu::touch_down(abs_coords, self.viewport()) {
                         continue;
