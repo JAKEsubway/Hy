@@ -12,7 +12,7 @@
 //! Tapping a marker and then pressing a gamepad button binds the two, and
 //! while the game runs that gamepad button holds a finger down on the marker
 //! (so a marker placed over a game's "Fire" control fires the weapon).
-//! Tapping the marker that is waiting for a button again removes it.
+//! Delete removes the marker that is waiting for an input.
 //!
 //! Bindings are per app and are saved in `HyperHLE_button_bindings.txt`, so
 //! they survive a restart, unlike the quick menu's session-only settings.
@@ -120,6 +120,8 @@ const W_ADD: u16 = 10;
 const W_CLEAR: u16 = 11;
 const W_CLOSE: u16 = 12;
 const W_LOOK: u16 = 13;
+const W_LOCK_BIND: u16 = 19;
+const DEFAULT_LOCK_BIND: Binding = Binding::Key(sdl2::keyboard::Scancode::F8);
 const W_HIDE: u16 = 14;
 const W_ADD_CIRCLE: u16 = 15;
 const W_ADD_CROSS: u16 = 16;
@@ -139,6 +141,11 @@ pub enum Binding {
 }
 
 impl Binding {
+    fn needs_mouse_lock(self) -> bool {
+        use sdl2::mouse::MouseButton::{Left, Right};
+        matches!(self, Self::Mouse(Left | Right))
+    }
+
     fn saved_name(self) -> String {
         match self {
             Self::Gamepad(button) => button.short_name().to_string(),
@@ -529,6 +536,8 @@ struct Ui {
     circle_key_target: Option<usize>,
     mouse_look: bool,
     mouse_free: bool,
+    lock_binding: Binding,
+    picking_lock_binding: bool,
     /// Camera mode: the right stick drags a finger across the middle of the
     /// screen instead of driving the cross pad. This is the look-around
     /// gesture mobile games use, and it needs a finger that keeps travelling,
@@ -581,6 +590,8 @@ impl Ui {
             circle_key_target: None,
             mouse_look: false,
             mouse_free: false,
+            lock_binding: DEFAULT_LOCK_BIND,
+            picking_lock_binding: false,
             look: false,
             look_at: LOOK_CENTRE,
             look_touching: false,
@@ -1173,6 +1184,8 @@ pub fn init(enabled: bool, app_id: Option<&str>) {
     ui.circle_key_target = None;
     ui.mouse_look = false;
     ui.mouse_free = false;
+    ui.lock_binding = DEFAULT_LOCK_BIND;
+    ui.picking_lock_binding = false;
     ui.dpad = 0;
     ui.look = false;
     ui.hidden = false;
@@ -1183,10 +1196,11 @@ pub fn init(enabled: bool, app_id: Option<&str>) {
         if enabled {
             let (markers, pads) = load_entry_in(&bindings_path(), app_id);
             ui.markers = markers;
-            if let Some((pads, look, hidden)) = pads {
+            if let Some((pads, look, hidden, lock_binding)) = pads {
                 ui.pads = pads;
                 ui.look = look;
                 ui.hidden = hidden;
+                ui.lock_binding = lock_binding;
             }
         }
     }
@@ -1300,7 +1314,7 @@ fn format_pads(pads: &[Pad; PAD_COUNT], look: bool, hidden: bool) -> String {
 
 /// The inverse of [`format_pads`]. A missing or malformed pad keeps its
 /// default, so files written before the pads existed still load.
-fn parse_pads(text: &str) -> Option<([Pad; PAD_COUNT], bool, bool)> {
+fn parse_pads(text: &str) -> Option<([Pad; PAD_COUNT], bool, bool, Binding)> {
     let mut pads = [
         Pad::new(PadKind::Circle, PAD_DEFAULT_CENTERS[0].0, PAD_DEFAULT_CENTERS[0].1),
         Pad::new(
@@ -1312,7 +1326,15 @@ fn parse_pads(text: &str) -> Option<([Pad; PAD_COUNT], bool, bool)> {
     let mut found = false;
     let mut look = false;
     let mut hidden = false;
+    let mut lock_binding = DEFAULT_LOCK_BIND;
     for entry in text.split(';') {
+        if let Some(name) = entry.strip_prefix("lock,") {
+            if let Some(binding) = Binding::parse(name) {
+                lock_binding = binding;
+                found = true;
+            }
+            continue;
+        }
         if entry.trim() == "look" {
             look = true;
             found = true;
@@ -1364,7 +1386,7 @@ fn parse_pads(text: &str) -> Option<([Pad; PAD_COUNT], bool, bool)> {
         }
         found = true;
     }
-    found.then_some((pads, look, hidden))
+    found.then_some((pads, look, hidden, lock_binding))
 }
 
 /// Everything saved for an app: its markers (empty for a file written before
@@ -1372,7 +1394,7 @@ fn parse_pads(text: &str) -> Option<([Pad; PAD_COUNT], bool, bool)> {
 fn load_entry_in(
     path: &std::path::Path,
     app_id: &str,
-) -> (Vec<Marker>, Option<([Pad; PAD_COUNT], bool, bool)>) {
+) -> (Vec<Marker>, Option<([Pad; PAD_COUNT], bool, bool, Binding)>) {
     if app_id.is_empty() {
         return (Vec::new(), None);
     }
@@ -1435,12 +1457,16 @@ fn save_to(ui: &Ui, path: &std::path::Path) {
             || pad.cy != PAD_DEFAULT_CENTERS[pad.kind.pad()].1
             || pad.radius != PAD_DEFAULT_RADIUS
     });
-    if !ui.markers.is_empty() || pads_changed || ui.look || ui.hidden {
+    if !ui.markers.is_empty() || pads_changed || ui.look || ui.hidden || ui.lock_binding != DEFAULT_LOCK_BIND {
         contents.push_str(&ui.app_id);
         contents.push_str(": ");
         contents.push_str(&format_markers(&ui.markers));
         contents.push_str(" | ");
         contents.push_str(&format_pads(&ui.pads, ui.look, ui.hidden));
+        if ui.lock_binding != DEFAULT_LOCK_BIND {
+            contents.push_str(";lock,");
+            contents.push_str(&ui.lock_binding.saved_name());
+        }
         contents.push('\n');
     }
     if let Err(error) = std::fs::write(path, contents) {
@@ -1535,7 +1561,7 @@ fn clear_markers(ui: &mut Ui) {
 
 /// A physical left click assigns the selected marker before overlay hit-testing.
 pub fn waiting_for_binding() -> bool {
-    UI.lock().is_ok_and(|ui| ui.enabled && ui.bind_target.is_some())
+    UI.lock().is_ok_and(|ui| ui.enabled && (ui.bind_target.is_some() || ui.picking_lock_binding))
 }
 
 /// Runs a gamepad button event through the overlay. `Some(..)` means the
@@ -1547,10 +1573,13 @@ fn apply_input(ui: &mut Ui, button: Binding, pressed: bool) -> Option<Vec<Marker
         return None;
     }
     if pressed {
+        if std::mem::take(&mut ui.picking_lock_binding) {
+            ui.lock_binding = button;
+            ui.menu_open = false;
+            save(ui);
+            return Some(Vec::new());
+        }
         if let Some(index) = ui.bind_target.take() {
-            if button == Binding::Key(sdl2::keyboard::Scancode::Escape) {
-                return Some(Vec::new());
-            }
             if index < ui.markers.len() {
                 release_marker(ui, index);
                 if button == Binding::Key(sdl2::keyboard::Scancode::Delete) {
@@ -1563,6 +1592,19 @@ fn apply_input(ui: &mut Ui, button: Binding, pressed: bool) -> Option<Vec<Marker
             save(ui);
             return Some(Vec::new());
         }
+    }
+    if ui.look && button == ui.lock_binding {
+        let mut changes = Vec::new();
+        if pressed {
+            let free = !ui.mouse_free;
+            if let Some(up) = free_camera_mouse(ui, free) {
+                changes.push(up);
+            }
+        }
+        return Some(changes);
+    }
+    if pressed && button.needs_mouse_lock() && (!ui.look || ui.mouse_free) {
+        return None;
     }
     // The D-pad drives the cross pad. This is done here, on the edge, rather
     // than left for the next pad poll: a weapon-wheel tap can go down and up
@@ -1660,18 +1702,14 @@ pub fn unlock_camera_mouse() {
     }
 }
 
-pub fn camera_lock_key(pressed: bool, repeat: bool) -> bool {
-    let Ok(mut ui) = UI.lock() else { return false };
-    if !ui.enabled || !ui.look {
-        return false;
-    }
-    if pressed && !repeat {
-        let free = !ui.mouse_free;
-        if let Some(up) = free_camera_mouse(&mut ui, free) {
-            queue_change(up);
+pub fn release_locked_markers() {
+    if let Ok(mut ui) = UI.lock() {
+        for index in 0..ui.markers.len() {
+            if ui.markers[index].button.is_some_and(Binding::needs_mouse_lock) {
+                release_marker(&mut ui, index);
+            }
         }
     }
-    true
 }
 
 fn mouse_look_inner(ui: &mut Ui, delta: (f32, f32)) -> Vec<MarkerTouch> {
@@ -1812,15 +1850,20 @@ fn compute_layout(ui: &Ui, viewport: (u32, u32, u32, u32)) -> Layout {
         let height = header_h + row_h * ids.len() as f32 + hint_h + 6.0 * s;
         let mut rows = Vec::with_capacity(ids.len());
         for (index, id) in ids.iter().enumerate() {
-            rows.push((
-                *id,
-                Rect {
-                    x: x + 6.0 * s,
-                    y: y + header_h + index as f32 * row_h + 1.0 * s,
-                    w: width - 12.0 * s,
-                    h: row_h - 2.0 * s,
-                },
-            ));
+            let mut row = Rect {
+                x: x + 6.0 * s,
+                y: y + header_h + index as f32 * row_h + 1.0 * s,
+                w: width - 12.0 * s,
+                h: row_h - 2.0 * s,
+            };
+            if *id == W_LOOK {
+                row.w = (row.w - 2.0 * s) * 0.5;
+                rows.push((*id, row));
+                row.x += row.w + 2.0 * s;
+                rows.push((W_LOCK_BIND, row));
+            } else {
+                rows.push((*id, row));
+            }
         }
         let hint = Rect {
             x: x + 8.0 * s,
@@ -1934,6 +1977,8 @@ unsafe fn build_scene(
                     let index = if *id == W_REACH_CIRCLE { 0 } else { 1 };
                     (reach_label(&ui.pads[index]), COL_ROW)
                 }
+                W_LOCK_BIND if ui.picking_lock_binding => ("PRESS INPUT".to_string(), COL_BINDING),
+                W_LOCK_BIND => (format!("LOCK: {}", ui.lock_binding.label()), COL_ROW),
                 W_LOOK => (
                     if ui.look {
                         "CAMERA: ON".to_string()
@@ -1954,13 +1999,14 @@ unsafe fn build_scene(
                 _ => ("CLOSE".to_string(), COL_ROW),
             };
             scene.rect(row.x, row.y, row.w, row.h, color);
-            scene.text(gles, &label, row.x + 6.0 * s, row.y + 5.0 * s, 11.0 * s, COL_TEXT);
+            let font = (11.0 * s).min((row.w - 10.0 * s) / (label.len() as f32 * 0.65));
+            scene.text(gles, &label, row.x + 6.0 * s, row.y + 5.0 * s, font, COL_TEXT);
         }
         let hint = menu.hint;
         for (line, text) in [
-            "TAP TO BIND KEY / MOUSE / PAD",
-            "DRAG: MOVE   DEL: DELETE SELECTED",
-            "WASD: CIRCLE   ARROWS: CROSS   F8: LOCK",
+            "TAP: PICK PAD BTN",
+            "DRAG: MOVE",
+            "DEL: DELETE SELECTED",
         ]
         .iter()
         .enumerate()
@@ -2041,7 +2087,7 @@ unsafe fn build_scene(
         );
     }
     if let Some((_, rect)) = layout.markers.iter().find(|(i, _)| Some(*i) == ui.bind_target) {
-        let lines = ["PRESS KEY / MOUSE / PAD", "ESC CANCEL   DEL REMOVE"];
+        let lines = ["PRESS KEY / MOUSE / PAD", "DEL: REMOVE"];
         let width = (146.0 * s).min(viewport.2 as f32);
         let height = (29.0 * s).min(viewport.3 as f32);
         let x = (rect.x + (rect.w - width) * 0.5).clamp(0.0, viewport.2 as f32 - width);
@@ -2364,6 +2410,10 @@ fn touch_down_inner_abs(
     if !ui.enabled {
         return false;
     }
+    if ui.picking_lock_binding || ui.bind_target.is_some() {
+        ui.pending = W_MENU;
+        return true;
+    }
     let layout = compute_layout(ui, viewport);
     let p = (abs.0 - viewport.0 as f32, abs.1 - viewport.1 as f32);
     if layout.button.contains(p.0, p.1) {
@@ -2492,12 +2542,6 @@ fn touch_up_inner_abs(ui: &mut Ui, abs: (f32, f32), viewport: (u32, u32, u32, u3
         }
         if moved {
             save(ui);
-        } else if ui.bind_target == Some(index) {
-            // Tapping the marker that is waiting for a button deletes it.
-            ui.bind_target = None;
-            release_marker(ui, index);
-            ui.markers.remove(index);
-            save(ui);
         } else {
             ui.bind_target = Some(index);
             ui.menu_open = false;
@@ -2552,6 +2596,11 @@ fn touch_up_inner_abs(ui: &mut Ui, abs: (f32, f32), viewport: (u32, u32, u32, u3
         W_CLEAR => {
             if hit {
                 clear_markers(ui);
+            }
+        }
+        W_LOCK_BIND => {
+            if hit {
+                ui.picking_lock_binding = true;
             }
         }
         W_LOOK => {
@@ -2738,6 +2787,10 @@ mod tests {
             let mut ui = ui_with_marker(0.5, 0.5);
             tap(&mut ui, (240.0, 160.0), VIEWPORT);
             assert!(apply_input(&mut ui, binding, true).unwrap().is_empty());
+            if binding.needs_mouse_lock() {
+                assert!(apply_input(&mut ui, binding, true).is_none());
+                ui.look = true;
+            }
             ui.markers = parse_markers(&format_markers(&ui.markers));
             assert_eq!(ui.markers[0].button, Some(binding));
             assert_eq!(apply_input(&mut ui, binding, true).unwrap()[0].action, MarkerAction::Down);
@@ -2877,7 +2930,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_rebind_preserves_the_marker_and_its_binding() {
+    fn escape_binds_to_the_selected_marker() {
         let mut ui = ui_with_marker(0.5, 0.5);
         let binding = Binding::Gamepad(Button::A);
         ui.markers[0].button = Some(binding);
@@ -2885,8 +2938,8 @@ mod tests {
         let escape = Binding::Key(sdl2::keyboard::Scancode::Escape);
         assert!(apply_input(&mut ui, escape, true).unwrap().is_empty());
         assert_eq!(ui.bind_target, None);
-        assert_eq!(ui.markers[0].button, Some(binding));
-        assert!(apply_input(&mut ui, escape, true).is_none());
+        assert_eq!(ui.markers[0].button, Some(escape));
+        assert_eq!(apply_input(&mut ui, escape, true).unwrap()[0].action, MarkerAction::Down);
     }
 
     #[test]
@@ -2907,13 +2960,13 @@ mod tests {
     }
 
     #[test]
-    fn tapping_an_armed_marker_again_removes_it() {
+    fn tapping_an_armed_marker_keeps_it_selected() {
         let mut ui = ui_with_marker(0.5, 0.5);
         tap(&mut ui, (240.0, 160.0), VIEWPORT);
         assert_eq!(ui.bind_target, Some(0));
         tap(&mut ui, (240.0, 160.0), VIEWPORT);
-        assert!(ui.markers.is_empty());
-        assert_eq!(ui.bind_target, None);
+        assert_eq!(ui.markers.len(), 1);
+        assert_eq!(ui.bind_target, Some(0));
     }
 
     #[test]
@@ -4207,7 +4260,7 @@ mod tests {
         // Files written before the pad was renamed still have their cross
         // pad's position and size.
         let parsed = parse_pads("triangle,0.700,0.600,0.200,on");
-        let (pads, _, _) = parsed.expect("the entry parses");
+        let (pads, _, _, _) = parsed.expect("the entry parses");
         assert!(pads[1].enabled);
         assert!((pads[1].cx - 0.700).abs() < 0.001);
         assert!((pads[1].radius - 0.200).abs() < 0.001);
@@ -4226,7 +4279,7 @@ mod tests {
         ui.markers.push(Marker::new(0, 0.5, 0.4));
         save_to(&ui, &path);
         let (markers, pads) = load_entry_in(&path, "com.test.pads");
-        let (pads, look, hidden) = pads.expect("the file has the pads section");
+        let (pads, look, hidden, _) = pads.expect("the file has the pads section");
         assert!(!look);
         assert!(!hidden);
         assert_eq!(markers.len(), 1);
@@ -4335,10 +4388,12 @@ mod tests {
         let path = bindings_path_in(&dir);
         let mut ui = pads_ui();
         ui.app_id = "com.test.look".to_string();
+        ui.lock_binding = Binding::Key(sdl2::keyboard::Scancode::Escape);
         ui.look = true;
         save_to(&ui, &path);
         let (_, pads) = load_entry_in(&path, "com.test.look");
-        let (_, look, _) = pads.expect("the file has an entry");
+        let (_, look, _, lock_binding) = pads.expect("the file has an entry");
+        assert_eq!(lock_binding, ui.lock_binding);
         assert!(look);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -4361,6 +4416,7 @@ mod tests {
             W_ADD_CROSS,
             W_REACH_CROSS,
             W_LOOK,
+            W_LOCK_BIND,
             W_HIDE,
             W_CLEAR,
             W_CLOSE,
@@ -4371,6 +4427,7 @@ mod tests {
         for (id, rect) in &menu.rows {
             let at = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
             ui.pending = W_NONE;
+            ui.picking_lock_binding = false;
             assert!(touch_down_inner_abs(&mut ui, at, VIEWPORT), "row {id} is tappable");
             assert_eq!(ui.pending, *id, "the tap lands on row {id}");
             touch_up_inner_abs(&mut ui, at, VIEWPORT);
@@ -4463,7 +4520,7 @@ mod tests {
         assert!(!ui.menu_open);
         save_to(&ui, &path);
         let (_, pads) = load_entry_in(&path, "com.test.hide");
-        let (_, _, hidden) = pads.expect("the app has state");
+        let (_, _, hidden, _) = pads.expect("the app has state");
         assert!(hidden);
         std::fs::remove_dir_all(&dir).unwrap();
     }

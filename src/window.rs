@@ -2241,6 +2241,9 @@ impl Window {
                 let mouse = window._sdl_ctx.mouse();
                 mouse.set_relative_mouse_mode(wanted);
                 window.camera_mouse_locked = mouse.relative_mouse_mode();
+                if !window.camera_mouse_locked {
+                    crate::button_bind::release_locked_markers();
+                }
                 if wanted && !window.camera_mouse_locked {
                     crate::button_bind::unlock_camera_mouse();
                 }
@@ -2285,14 +2288,6 @@ impl Window {
             }
 
             use crate::button_bind::Binding;
-            if let E::KeyDown { scancode: Some(sdl2::keyboard::Scancode::F8), repeat, .. }
-                | E::KeyUp { scancode: Some(sdl2::keyboard::Scancode::F8), repeat, .. } = event
-            {
-                if crate::button_bind::camera_lock_key(matches!(event, E::KeyDown { .. }), repeat) {
-                    sync_mouse_lock(self);
-                    continue;
-                }
-            }
             if let E::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, which, .. } = event {
                 if which == u32::MAX
                     || (!self.camera_mouse_locked && !crate::button_bind::waiting_for_binding())
@@ -2354,6 +2349,7 @@ impl Window {
                             self.held_bindings.retain(|held| *held != binding);
                         }
                         queue_binding_changes(self, changes.unwrap_or_default());
+                        sync_mouse_lock(self);
                         continue;
                     }
                 }
