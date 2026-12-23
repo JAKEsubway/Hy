@@ -12,7 +12,7 @@
 //! Tapping a marker and then pressing a gamepad button binds the two, and
 //! while the game runs that gamepad button holds a finger down on the marker
 //! (so a marker placed over a game's "Fire" control fires the weapon).
-//! Tapping the marker that is waiting for a button again removes it.
+//! Delete removes the marker that is waiting for an input.
 //!
 //! Bindings are per app and are saved in `HyperHLE_button_bindings.txt`, so
 //! they survive a restart, unlike the quick menu's session-only settings.
@@ -85,6 +85,8 @@ const MOVE_EPSILON: f32 = 0.02;
 /// thumb never leaves the glass doing that; lifting the finger there makes the
 /// game stop the character until the stick is released.
 const PAD_RELEASE_DELAY: f32 = 0.12;
+/// Time for a WASD swipe from the centre to the rim.
+const KEY_SWIPE_SECONDS: f32 = 0.06;
 
 // Camera ("look") mode.
 /// How fast a fully pushed right stick drags the look finger, in fractions of
@@ -129,6 +131,57 @@ const W_MARKER_BASE: u16 = 100;
 /// is its gauge / size handle.
 const W_PAD_BASE: u16 = 200;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    Gamepad(Button),
+    Key(sdl2::keyboard::Scancode),
+    Mouse(sdl2::mouse::MouseButton),
+}
+
+impl Binding {
+    fn needs_mouse_lock(self) -> bool {
+        use sdl2::mouse::MouseButton::{Left, Right};
+        matches!(self, Self::Mouse(Left | Right))
+    }
+
+    fn saved_name(self) -> String {
+        match self {
+            Self::Gamepad(button) => button.short_name().to_string(),
+            Self::Key(key) => format!("Key-{}", key.name().replace('%', "%25").replace(',', "%2C").replace(';', "%3B")),
+            Self::Mouse(button) => format!("Mouse-{}", button as u8),
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        if let Some(code) = name.strip_prefix("Key-") {
+            return sdl2::keyboard::Scancode::from_name(&code.replace("%3B", ";").replace("%2C", ",").replace("%25", "%")).map(Self::Key);
+        }
+        if let Some(code) = name.strip_prefix("Mouse-") {
+            let button = sdl2::mouse::MouseButton::from_ll(code.parse().ok()?);
+            return (button != sdl2::mouse::MouseButton::Unknown).then_some(Self::Mouse(button));
+        }
+        Button::from_short_name(name).map(Self::Gamepad)
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Gamepad(button) => button.display_name().to_string(),
+            Self::Key(key) => format!("{key:?}"),
+            Self::Mouse(button) => {
+                use sdl2::mouse::MouseButton::*;
+                match button {
+                    Left => "LMB",
+                    Right => "RMB",
+                    Middle => "MMB",
+                    X1 => "X1",
+                    X2 => "X2",
+                    Unknown => "?",
+                }.to_string()
+            }
+        }
+    }
+}
+
 /// One on-screen control.
 #[derive(Clone, Copy, Debug)]
 struct Marker {
@@ -141,7 +194,7 @@ struct Marker {
     x: f32,
     y: f32,
     /// The gamepad button that holds a finger down here.
-    button: Option<Button>,
+    button: Option<Binding>,
     /// Whether the game is currently being sent a touch for this marker.
     held: bool,
 }
@@ -160,7 +213,7 @@ impl Marker {
     /// The text on the marker. Unbound markers ask for a binding.
     fn label(self) -> String {
         match self.button {
-            Some(button) => button.display_name().to_string(),
+            Some(button) => button.label(),
             None => "?".to_string(),
         }
     }
@@ -416,7 +469,7 @@ fn dpad_dir(mask: u8) -> Option<usize> {
 fn dpad_claimed(ui: &Ui) -> u8 {
     let mut mask = 0;
     for marker in &ui.markers {
-        let Some(button) = marker.button else {
+        let Some(Binding::Gamepad(button)) = marker.button else {
             continue;
         };
         for (dpad_button, bit) in DPAD_BUTTONS {
@@ -431,7 +484,7 @@ fn dpad_claimed(ui: &Ui) -> u8 {
 /// Applies one D-pad button edge to the cross pad and returns the touches it
 /// owes, or `None` when the button is not the cross's to handle.
 ///
-/// Called straight from [apply_gamepad], on the edge itself. The alternative --
+/// Called straight from [apply_input], on the edge itself. The alternative --
 /// setting a bit and letting the next pad poll notice -- loses a tap that goes
 /// down and up inside one event poll, which is exactly how a weapon wheel is
 /// tapped. `None` means "carry on and treat this as an ordinary button", which
@@ -455,7 +508,7 @@ fn dpad_edge(ui: &mut Ui, bit: u8, pressed: bool) -> Option<Vec<MarkerTouch>> {
     if claimed {
         return None;
     }
-    let direction = dpad_dir(ui.dpad & !dpad_claimed(ui));
+    let direction = dpad_dir((ui.dpad & !dpad_claimed(ui)) | ui.keyboard_dirs[cross]);
     let mut changes = Vec::new();
     // The press lands on the edge, so a tap is never missed. The release is
     // left to the pad's own grace period, which the next polls run out: a
@@ -477,6 +530,10 @@ struct Ui {
     /// Which D-pad buttons are down right now, as the bitmask [DPAD_BUTTONS]
     /// sets. The cross pad follows this and ignores the sticks entirely.
     dpad: u8,
+    keyboard_dirs: [u8; PAD_COUNT],
+    circle_key_target: Option<usize>,
+    mouse_look: bool,
+    mouse_free: bool,
     /// Camera mode: the right stick drags a finger across the middle of the
     /// screen instead of driving the cross pad. This is the look-around
     /// gesture mobile games use, and it needs a finger that keeps travelling,
@@ -501,7 +558,7 @@ struct Ui {
     next_id: u8,
     /// Set when a gamepad press just bound a marker; [gamepad_button] logs
     /// it after dropping the lock.
-    just_bound: Option<Button>,
+    just_bound: Option<Binding>,
     /// "Hide buttons": draws markers and pads almost invisibly, so they stop
     /// covering the game, while still working. The overlay's own button stays
     /// fully visible so it can be undone.
@@ -525,6 +582,10 @@ impl Ui {
             pad_press: (0.0, 0.0),
             pad_press_moved: false,
             dpad: 0,
+            keyboard_dirs: [0; PAD_COUNT],
+            circle_key_target: None,
+            mouse_look: false,
+            mouse_free: false,
             look: false,
             look_at: LOOK_CENTRE,
             look_touching: false,
@@ -693,10 +754,33 @@ fn pads_move_inner(ui: &mut Ui, sticks: [f32; 4], dt: f32) -> Vec<MarkerTouch> {
         let taken = ui.markers.iter().any(|marker| {
             marker
                 .button
-                .is_some_and(|button| CIRCLE_DIRECTION_BUTTONS.contains(&button))
+                .is_some_and(|input| matches!(input, Binding::Gamepad(b) if CIRCLE_DIRECTION_BUTTONS.contains(&b)))
         });
         let (axis, push) = stick_axis(sticks, 0);
-        if taken {
+        if let Some(direction) = ui.circle_key_target {
+            let pad = &mut ui.pads[index];
+            let target = PAD_DIRECTIONS_8[direction];
+            let dx = target.0 - pad.axis.0;
+            let dy = target.1 - pad.axis.1;
+            let distance = dx.hypot(dy);
+            // Even a slow poll must deliver an intermediate touch position.
+            let step = (dt / KEY_SWIPE_SECONDS).clamp(0.0, 0.5);
+            if distance > 0.0 && step > 0.0 {
+                pad.axis = if distance <= step {
+                    target
+                } else {
+                    (pad.axis.0 + dx * step / distance, pad.axis.1 + dy * step / distance)
+                };
+                pad.push = pad.axis.0.hypot(pad.axis.1).min(1.0);
+                changes.push(pad_touch_at(pad, PadAction::Move));
+            }
+            pad.rest = 0.0;
+            if ui.keyboard_dirs[index] == 0 && pad.axis == target {
+                ui.circle_key_target = None;
+            }
+        } else if ui.keyboard_dirs[index] != 0 {
+            apply_pad_push(&mut ui.pads[index], (0.0, 0.0), 0.0, dt, &mut changes);
+        } else if taken {
             ui.pads[index].axis = axis;
             ui.pads[index].push = push;
             if std::mem::replace(&mut ui.pads[index].touching, false) {
@@ -718,7 +802,11 @@ fn pads_move_inner(ui: &mut Ui, sticks: [f32; 4], dt: f32) -> Vec<MarkerTouch> {
         // A button a marker has claimed belongs to that marker, but only that
         // button: binding D-pad up must not take away left and right.
         let held = ui.dpad & !dpad_claimed(ui);
-        if held != ui.dpad && std::mem::replace(&mut ui.pads[index].touching, false) {
+        let direction = dpad_dir(held | ui.keyboard_dirs[index]);
+        if held != ui.dpad
+            && direction.is_none()
+            && std::mem::replace(&mut ui.pads[index].touching, false)
+        {
             // The directions that are left do not make one: let go rather than
             // leave a finger on a spot the player did not choose.
             changes.push(pad_release(&mut ui.pads[index]));
@@ -727,7 +815,6 @@ fn pads_move_inner(ui: &mut Ui, sticks: [f32; 4], dt: f32) -> Vec<MarkerTouch> {
         // The D-pad edges press and move the cross; this poll is what runs the
         // release grace period out afterwards, and what lets go when the button
         // is already up (a tap plays out even with no further edges).
-        let direction = dpad_dir(held);
         apply_pad_direction(&mut ui.pads[index], direction, dt, &mut changes);
     }
 
@@ -743,9 +830,10 @@ fn pads_move_inner(ui: &mut Ui, sticks: [f32; 4], dt: f32) -> Vec<MarkerTouch> {
 /// box the finger is lifted and put back in the middle, so a long turn is just
 /// a held stick. Letting go lifts the finger.
 fn look_move(ui: &mut Ui, sticks: [f32; 4], dt: f32, changes: &mut Vec<MarkerTouch>) {
-    if !ui.look {
+    if !ui.look || (ui.mouse_look && sticks[2].abs().max(sticks[3].abs()) <= LOOK_DEADZONE) {
         return;
     }
+    ui.mouse_look = false;
     let (x, y) = (sticks[2], sticks[3]);
     let pushed = x.abs().max(y.abs()) > LOOK_DEADZONE;
     if !pushed {
@@ -761,31 +849,56 @@ fn look_move(ui: &mut Ui, sticks: [f32; 4], dt: f32, changes: &mut Vec<MarkerTou
         return;
     }
     let dt = dt.clamp(0.0, 0.1);
-    let next = (
-        ui.look_at.0 + x * LOOK_SPEED * dt,
-        ui.look_at.1 + y * LOOK_SPEED * dt,
-    );
-    // The drag stays inside its box, so the camera's finger never wanders into
-    // the game's own controls.
-    let (lo_x, hi_x) = (LOOK_BOX.0 - LOOK_BOX.2, LOOK_BOX.0 + LOOK_BOX.2);
-    let (lo_y, hi_y) = (
-        LOOK_BOX.1 - LOOK_BOX.2 * 1.6,
-        LOOK_BOX.1 + LOOK_BOX.2 * 1.6,
-    );
-    if next.0 < lo_x || next.0 > hi_x || next.1 < lo_y || next.1 > hi_y {
-        // Out of room: finish this drag and start a fresh one from the middle,
-        // so the camera keeps turning in the same direction.
+    move_look(ui, (x * LOOK_SPEED * dt, y * LOOK_SPEED * dt), changes);
+}
+
+fn move_look(ui: &mut Ui, delta: (f32, f32), changes: &mut Vec<MarkerTouch>) {
+    if !delta.0.is_finite() || !delta.1.is_finite() {
+        return;
+    }
+    let radius = (LOOK_BOX.2, LOOK_BOX.2 * 1.6);
+    let lo = (LOOK_CENTRE.0 - radius.0, LOOK_CENTRE.1 - radius.1);
+    let hi = (LOOK_CENTRE.0 + radius.0, LOOK_CENTRE.1 + radius.1);
+    // Bound event amplification for a pathological relative mouse sample.
+    // Scale both components together so the direction is preserved.
+    let limit = (delta.0.abs() / (8.0 * radius.0))
+        .max(delta.1.abs() / (8.0 * radius.1))
+        .max(1.0);
+    let mut remaining = (delta.0 / limit, delta.1 / limit);
+    if remaining.0.abs().max(remaining.1.abs()) < 1e-4 {
+        return;
+    }
+    let available = |at: f32, d: f32, low: f32, high: f32| {
+        if d > 0.0 {
+            (high - at) / d
+        } else if d < 0.0 {
+            (low - at) / d
+        } else {
+            1.0
+        }
+    };
+    // Draw to the boundary before lifting. Continue any unspent motion
+    // from the centre instead of losing an entire flick on a re-grab.
+    loop {
+        let t = available(ui.look_at.0, remaining.0, lo.0, hi.0)
+            .min(available(ui.look_at.1, remaining.1, lo.1, hi.1))
+            .clamp(0.0, 1.0);
+        let next = (
+            (ui.look_at.0 + t * remaining.0).clamp(lo.0, hi.0),
+            (ui.look_at.1 + t * remaining.1).clamp(lo.1, hi.1),
+        );
+        if next != ui.look_at {
+            ui.look_at = next;
+            changes.push(look_touch(next, MarkerAction::Move));
+        }
+        if t >= 1.0 {
+            break;
+        }
         changes.push(look_touch(ui.look_at, MarkerAction::Up));
         ui.look_at = LOOK_CENTRE;
         changes.push(look_touch(ui.look_at, MarkerAction::Down));
-        return;
+        remaining = (remaining.0 * (1.0 - t), remaining.1 * (1.0 - t));
     }
-    // A tiny movement is not worth a Move event.
-    if (next.0 - ui.look_at.0).abs() < 1e-4 && (next.1 - ui.look_at.1).abs() < 1e-4 {
-        return;
-    }
-    ui.look_at = next;
-    changes.push(look_touch(ui.look_at, MarkerAction::Move));
 }
 
 fn look_touch(position: (f32, f32), action: MarkerAction) -> MarkerTouch {
@@ -1088,6 +1201,10 @@ pub fn init(enabled: bool, app_id: Option<&str>) {
         ),
     ];
     ui.pad_press_moved = false;
+    ui.keyboard_dirs = [0; PAD_COUNT];
+    ui.circle_key_target = None;
+    ui.mouse_look = false;
+    ui.mouse_free = false;
     ui.dpad = 0;
     ui.look = false;
     ui.hidden = false;
@@ -1140,7 +1257,7 @@ fn format_markers(markers: &[Marker]) -> String {
                 "{:.3},{:.3},{}",
                 marker.x,
                 marker.y,
-                marker.button.map_or("none", |button| button.short_name())
+                marker.button.map_or_else(|| "none".to_string(), Binding::saved_name)
             )
         })
         .collect::<Vec<_>>()
@@ -1168,7 +1285,7 @@ fn parse_markers(text: &str) -> Vec<Marker> {
         }
         let button = match button.trim() {
             "none" | "" => None,
-            name => match Button::from_short_name(name) {
+            name => match Binding::parse(name) {
                 Some(button) => Some(button),
                 None => continue,
             },
@@ -1336,7 +1453,7 @@ fn save_to(ui: &Ui, path: &std::path::Path) {
             }
         }
     }
-    let mut contents = String::from("# Gamepad button bindings saved by \"Bind buttons\".\n");
+    let mut contents = String::from("# Input bindings saved by \"Bind buttons\".\n");
     for line in &others {
         contents.push_str(line);
         contents.push('\n');
@@ -1400,6 +1517,10 @@ fn cycle_reach(pad: &mut Pad) {
 fn toggle_pad(ui: &mut Ui, index: usize) {
     let pad = &mut ui.pads[index];
     pad.enabled = !pad.enabled;
+    ui.keyboard_dirs[index] = 0;
+    if index == PadKind::Circle.pad() {
+        ui.circle_key_target = None;
+    }
     if !pad.enabled && pad.kind == PadKind::Cross {
         // The cross is the D-pad's reader; with it off nothing would clear the
         // bits, and switching it back on would resurrect a direction.
@@ -1444,29 +1565,52 @@ fn clear_markers(ui: &mut Ui) {
     save(ui);
 }
 
+/// A physical left click assigns the selected marker before overlay hit-testing.
+pub fn waiting_for_binding() -> bool {
+    UI.lock().is_ok_and(|ui| ui.enabled && ui.bind_target.is_some())
+}
+
 /// Runs a gamepad button event through the overlay. `Some(..)` means the
 /// event belongs to the overlay (the returned changes may be empty, e.g.
 /// when the press was consumed by binding a marker), `None` means the normal
 /// controller mapping should handle it.
-fn apply_gamepad(ui: &mut Ui, button: Button, pressed: bool) -> Option<Vec<MarkerTouch>> {
+fn apply_input(ui: &mut Ui, button: Binding, pressed: bool) -> Option<Vec<MarkerTouch>> {
     if !ui.enabled {
         return None;
     }
     if pressed {
         if let Some(index) = ui.bind_target.take() {
-            if let Some(marker) = ui.markers.get_mut(index) {
-                marker.button = Some(button);
+            if index < ui.markers.len() {
+                release_marker(ui, index);
+                if button == Binding::Key(sdl2::keyboard::Scancode::Delete) {
+                    ui.markers.remove(index);
+                } else {
+                    ui.markers[index].button = Some(button);
+                    ui.just_bound = Some(button);
+                }
             }
-            ui.just_bound = Some(button);
             save(ui);
             return Some(Vec::new());
         }
+    }
+    if ui.look && button == Binding::Key(sdl2::keyboard::Scancode::F8) {
+        let mut changes = Vec::new();
+        if pressed {
+            let free = !ui.mouse_free;
+            if let Some(up) = free_camera_mouse(ui, free) {
+                changes.push(up);
+            }
+        }
+        return Some(changes);
+    }
+    if pressed && button.needs_mouse_lock() && (!ui.look || ui.mouse_free) {
+        return None;
     }
     // The D-pad drives the cross pad. This is done here, on the edge, rather
     // than left for the next pad poll: a weapon-wheel tap can go down and up
     // inside one event poll, and a poll that only reads the held buttons would
     // never see it at all.
-    if let Some((_, bit)) = DPAD_BUTTONS.iter().find(|(b, _)| *b == button) {
+    if let Some((_, bit)) = DPAD_BUTTONS.iter().find(|(b, _)| Binding::Gamepad(*b) == button) {
         let changes = dpad_edge(ui, *bit, pressed);
         if changes.is_some() {
             return changes;
@@ -1496,7 +1640,95 @@ fn apply_gamepad(ui: &mut Ui, button: Button, pressed: bool) -> Option<Vec<Marke
             });
         }
     }
-    matched.then_some(changes)
+    if matched {
+        return Some(changes);
+    }
+    use sdl2::keyboard::Scancode::*;
+    let (index, bit) = match button {
+        Binding::Key(W) => (0, 1),
+        Binding::Key(D) => (0, 2),
+        Binding::Key(S) => (0, 4),
+        Binding::Key(A) => (0, 8),
+        Binding::Key(Up) => (1, 1),
+        Binding::Key(Right) => (1, 2),
+        Binding::Key(Down) => (1, 4),
+        Binding::Key(Left) => (1, 8),
+        _ => return None,
+    };
+    if !ui.pads[index].enabled {
+        return None;
+    }
+    if pressed {
+        ui.keyboard_dirs[index] |= bit;
+    } else {
+        ui.keyboard_dirs[index] &= !bit;
+    }
+    if index == PadKind::Cross.pad() {
+        let dir = dpad_dir(ui.keyboard_dirs[index] | (ui.dpad & !dpad_claimed(ui)));
+        apply_pad_direction(&mut ui.pads[index], dir, 0.0, &mut changes);
+    } else if let Some(dir) = dpad_dir(ui.keyboard_dirs[index]) {
+        ui.circle_key_target = Some(dir);
+        let pad = &mut ui.pads[index];
+        if !pad.touching {
+            pad.axis = (0.0, 0.0);
+            pad.push = 0.0;
+            pad.touching = true;
+            changes.push(pad_touch_at(pad, PadAction::Down));
+        }
+        pad.rest = 0.0;
+    } else if ui.keyboard_dirs[index] != 0 {
+        ui.circle_key_target = None;
+    }
+    Some(changes)
+}
+
+pub fn camera_requests_mouse() -> bool {
+    UI.lock().is_ok_and(|ui| ui.enabled && ui.look && !ui.mouse_free)
+}
+
+fn free_camera_mouse(ui: &mut Ui, free: bool) -> Option<MarkerTouch> {
+    ui.mouse_free = free;
+    if free && std::mem::take(&mut ui.mouse_look) && std::mem::take(&mut ui.look_touching) {
+        return Some(look_touch(ui.look_at, MarkerAction::Up));
+    }
+    None
+}
+
+pub fn unlock_camera_mouse() {
+    if let Ok(mut ui) = UI.lock() {
+        if let Some(up) = free_camera_mouse(&mut ui, true) {
+            queue_change(up);
+        }
+    }
+}
+
+pub fn release_locked_markers() {
+    if let Ok(mut ui) = UI.lock() {
+        for index in 0..ui.markers.len() {
+            if ui.markers[index].button.is_some_and(Binding::needs_mouse_lock) {
+                release_marker(&mut ui, index);
+            }
+        }
+    }
+}
+
+fn mouse_look_inner(ui: &mut Ui, delta: (f32, f32)) -> Vec<MarkerTouch> {
+    let mut changes = Vec::new();
+    if !ui.enabled || !ui.look || ui.mouse_free || delta == (0.0, 0.0) {
+        return changes;
+    }
+    ui.mouse_look = true;
+    if !ui.look_touching {
+        ui.look_touching = true;
+        ui.look_at = LOOK_CENTRE;
+        changes.push(look_touch(ui.look_at, MarkerAction::Down));
+    }
+    move_look(ui, delta, &mut changes);
+    changes
+}
+
+pub fn mouse_look_motion(delta: (f32, f32)) -> Vec<MarkerTouch> {
+    UI.lock().map_or_else(|_| Vec::new(), |mut ui| mouse_look_inner(&mut ui, delta))
 }
 
 /// Takes the oldest change (from a deletion or a drag) the guest has not
@@ -1509,10 +1741,14 @@ pub fn take_pending_change() -> Option<MarkerTouch> {
 }
 
 /// Passes a gamepad button press or release to the overlay. See
-/// [`apply_gamepad`].
+/// [`apply_input`].
 pub fn gamepad_button(button: Button, pressed: bool) -> Option<Vec<MarkerTouch>> {
+    binding_event(Binding::Gamepad(button), pressed)
+}
+
+pub fn binding_event(button: Binding, pressed: bool) -> Option<Vec<MarkerTouch>> {
     let Ok(mut ui) = UI.lock() else { return None };
-    let result = apply_gamepad(&mut ui, button, pressed);
+    let result = apply_input(&mut ui, button, pressed);
     let bound_now = ui.just_bound.take();
     drop(ui);
     if let Some(bound) = bound_now {
@@ -1756,13 +1992,14 @@ unsafe fn build_scene(
                 _ => ("CLOSE".to_string(), COL_ROW),
             };
             scene.rect(row.x, row.y, row.w, row.h, color);
-            scene.text(gles, &label, row.x + 6.0 * s, row.y + 5.0 * s, 11.0 * s, COL_TEXT);
+            let font = (11.0 * s).min((row.w - 10.0 * s) / (label.len() as f32 * 0.65));
+            scene.text(gles, &label, row.x + 6.0 * s, row.y + 5.0 * s, font, COL_TEXT);
         }
         let hint = menu.hint;
         for (line, text) in [
             "TAP: PICK PAD BTN",
             "DRAG: MOVE",
-            "TAP ARMED: DELETE",
+            "DEL: DELETE SELECTED",
         ]
         .iter()
         .enumerate()
@@ -1772,7 +2009,7 @@ unsafe fn build_scene(
                 text,
                 hint.x,
                 hint.y + line as f32 * 11.0 * s,
-                9.0 * s,
+                (9.0 * s).min(hint.w / (text.len() as f32 * 0.65)),
                 COL_TEXT_DIM,
             );
         }
@@ -1819,11 +2056,7 @@ unsafe fn build_scene(
             rect.h - 2.0 * inset,
             fill,
         );
-        let label = if armed {
-            "?".to_string()
-        } else {
-            marker.label()
-        };
+        let label = marker.label();
         // Centred by eye: the atlas has no side bearings to measure with.
         // `s` shrinks when a long label would not fit the marker, so "L1" and
         // "<LS" both stay inside it at any screen size.
@@ -1845,6 +2078,22 @@ unsafe fn build_scene(
             label_size,
             label_color,
         );
+    }
+    if let Some((_, rect)) = layout.markers.iter().find(|(i, _)| Some(*i) == ui.bind_target) {
+        let lines = ["PRESS KEY / MOUSE / PAD", "DEL: REMOVE"];
+        let width = (146.0 * s).min(viewport.2 as f32);
+        let height = (29.0 * s).min(viewport.3 as f32);
+        let x = (rect.x + (rect.w - width) * 0.5).clamp(0.0, viewport.2 as f32 - width);
+        let above = rect.y - height - 3.0 * s;
+        let y = if above >= 0.0 { above } else {
+            (rect.y + rect.h + 3.0 * s).min(viewport.3 as f32 - height)
+        };
+        scene.rect(x, y, width, height, COL_PANEL);
+        let font = (9.0 * s).min(width / 16.0).min(height / 3.0);
+        for (line, text) in lines.iter().enumerate() {
+            let color = if line == 0 { COL_TEXT } else { COL_TEXT_DIM };
+            scene.text(gles, text, x + font * 0.5, y + font * (0.4 + line as f32 * 1.25), font, color);
+        }
     }
     Some(scene)
 }
@@ -2154,6 +2403,10 @@ fn touch_down_inner_abs(
     if !ui.enabled {
         return false;
     }
+    if ui.bind_target.is_some() {
+        ui.pending = W_MENU;
+        return true;
+    }
     let layout = compute_layout(ui, viewport);
     let p = (abs.0 - viewport.0 as f32, abs.1 - viewport.1 as f32);
     if layout.button.contains(p.0, p.1) {
@@ -2282,12 +2535,6 @@ fn touch_up_inner_abs(ui: &mut Ui, abs: (f32, f32), viewport: (u32, u32, u32, u3
         }
         if moved {
             save(ui);
-        } else if ui.bind_target == Some(index) {
-            // Tapping the marker that is waiting for a button deletes it.
-            ui.bind_target = None;
-            release_marker(ui, index);
-            ui.markers.remove(index);
-            save(ui);
         } else {
             ui.bind_target = Some(index);
             ui.menu_open = false;
@@ -2347,6 +2594,8 @@ fn touch_up_inner_abs(ui: &mut Ui, abs: (f32, f32), viewport: (u32, u32, u32, u3
         W_LOOK => {
             if hit {
                 ui.look = !ui.look;
+                ui.mouse_free = false;
+                ui.mouse_look = false;
                 // Turning the camera off must not leave a finger down.
                 if !ui.look && std::mem::replace(&mut ui.look_touching, false) {
                     queue_change(look_touch(ui.look_at, MarkerAction::Up));
@@ -2388,6 +2637,10 @@ pub fn touch_up(abs: (f32, f32), viewport: (u32, u32, u32, u32)) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn apply_gamepad(ui: &mut Ui, button: Button, pressed: bool) -> Option<Vec<MarkerTouch>> {
+        apply_input(ui, Binding::Gamepad(button), pressed)
+    }
+
     use super::*;
 
     const VIEWPORT: (u32, u32, u32, u32) = (0, 0, 480, 320);
@@ -2451,14 +2704,14 @@ mod tests {
     #[test]
     fn marker_serialization_round_trips() {
         let mut first = Marker::new(0, 0.25, 0.75);
-        first.button = Some(Button::X);
+        first.button = Some(Binding::Gamepad(Button::X));
         let markers = [first, Marker::new(1, 0.5, 0.1)];
         let text = format_markers(&markers);
         let parsed = parse_markers(&text);
         assert_eq!(parsed.len(), 2);
         assert!((parsed[0].x - 0.25).abs() < 0.001);
         assert!((parsed[0].y - 0.75).abs() < 0.001);
-        assert_eq!(parsed[0].button, Some(Button::X));
+        assert_eq!(parsed[0].button, Some(Binding::Gamepad(Button::X)));
         assert_eq!(parsed[1].button, None);
     }
 
@@ -2478,7 +2731,7 @@ mod tests {
         let mut ui = Ui::new();
         ui.app_id = "com.test.game".to_string();
         ui.markers.push(Marker::new(0, 0.25, 0.30));
-        ui.markers[0].button = Some(Button::Y);
+        ui.markers[0].button = Some(Binding::Gamepad(Button::Y));
         save_to(&ui, &path);
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("com.other.game: 0.100,0.200,A"));
@@ -2486,7 +2739,7 @@ mod tests {
         let (loaded, _) = load_entry_in(&path, "com.test.game");
         assert_eq!(loaded.len(), 1);
         assert!((loaded[0].y - 0.30).abs() < 0.001);
-        assert_eq!(loaded[0].button, Some(Button::Y));
+        assert_eq!(loaded[0].button, Some(Binding::Gamepad(Button::Y)));
         // The old app's line has no pads section, so it keeps the defaults.
         let (_, pads) = load_entry_in(&path, "com.other.game");
         assert!(pads.is_none());
@@ -2505,8 +2758,86 @@ mod tests {
     fn parsing_skips_entries_it_does_not_understand() {
         let parsed = parse_markers("0.1,0.2,X; nonsense ;0.3,0.4,NoSuchButton;0.6,0.7,A");
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].button, Some(Button::X));
-        assert_eq!(parsed[1].button, Some(Button::A));
+        assert_eq!(parsed[0].button, Some(Binding::Gamepad(Button::X)));
+        assert_eq!(parsed[1].button, Some(Binding::Gamepad(Button::A)));
+    }
+
+    #[test]
+    fn keyboard_and_mouse_bindings_survive_reload_and_release_the_touch() {
+        use sdl2::{keyboard::Scancode, mouse::MouseButton};
+        for binding in [
+            Binding::Key(Scancode::A),
+            Binding::Key(Scancode::Semicolon),
+            Binding::Key(Scancode::Comma),
+            Binding::Mouse(MouseButton::Left),
+            Binding::Mouse(MouseButton::X2),
+        ] {
+            let mut ui = ui_with_marker(0.5, 0.5);
+            tap(&mut ui, (240.0, 160.0), VIEWPORT);
+            assert!(apply_input(&mut ui, binding, true).unwrap().is_empty());
+            if binding.needs_mouse_lock() {
+                assert!(apply_input(&mut ui, binding, true).is_none());
+                ui.look = true;
+            }
+            ui.markers = parse_markers(&format_markers(&ui.markers));
+            assert_eq!(ui.markers[0].button, Some(binding));
+            assert_eq!(apply_input(&mut ui, binding, true).unwrap()[0].action, MarkerAction::Down);
+            assert_eq!(apply_input(&mut ui, binding, false).unwrap()[0].action, MarkerAction::Up);
+        }
+    }
+
+    #[test]
+    fn a_short_wasd_tap_swipes_from_the_centre_through_intermediate_positions() {
+        let mut ui = Ui::new();
+        ui.enabled = true;
+        ui.pads[0].enabled = true;
+        let w = Binding::Key(sdl2::keyboard::Scancode::W);
+        let down = apply_input(&mut ui, w, true).unwrap();
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].action, MarkerAction::Down);
+        assert_eq!(down[0].position, (ui.pads[0].cx, ui.pads[0].cy));
+        apply_input(&mut ui, w, false).unwrap();
+        let mid = pads_move_inner(&mut ui, [0.0; 4], 0.1);
+        let end = pads_move_inner(&mut ui, [0.0; 4], 0.1);
+        assert_eq!(mid[0].action, MarkerAction::Move);
+        assert_eq!(end[0].action, MarkerAction::Move);
+        assert!(down[0].position.1 > mid[0].position.1 && mid[0].position.1 > end[0].position.1);
+        assert_eq!(ui.pads[0].push, 1.0);
+        assert!(pads_move_inner(&mut ui, [0.0; 4], 0.1).is_empty());
+        assert_eq!(pads_move_inner(&mut ui, [0.0; 4], 0.1)[0].action, MarkerAction::Up);
+    }
+
+    #[test]
+    fn desktop_controls_can_walk_select_and_look_together() {
+        use sdl2::{keyboard::Scancode, mouse::MouseButton};
+        let mut ui = Ui::new();
+        ui.enabled = true;
+        ui.pads[0].enabled = true;
+        ui.pads[1].enabled = true;
+        ui.look = true;
+        for input in [Binding::Key(Scancode::W), Binding::Key(Scancode::Left)] {
+            let changes = apply_input(&mut ui, input, true).unwrap();
+            assert!(changes.iter().any(|c| c.action == MarkerAction::Down));
+        }
+        assert!(apply_input(&mut ui, Binding::Mouse(MouseButton::Right), true).is_none());
+        let motion = mouse_look_inner(&mut ui, (0.02, -0.01));
+        assert_eq!(motion[0].action, MarkerAction::Down);
+        assert_eq!(motion[1].action, MarkerAction::Move);
+        pads_move_inner(&mut ui, [0.0; 4], 0.05);
+        assert!(ui.pads[0].touching && ui.pads[1].touching && ui.look_touching);
+        let mut changes = Vec::new();
+        move_look(&mut ui, (0.02, -0.01), &mut changes);
+        assert_eq!(changes[0].action, MarkerAction::Move);
+        assert_eq!(free_camera_mouse(&mut ui, true).unwrap().action, MarkerAction::Up);
+        assert!(!ui.look_touching);
+        assert!(mouse_look_inner(&mut ui, (0.1, 0.1)).is_empty());
+        for key in [Scancode::W, Scancode::Left] {
+            apply_input(&mut ui, Binding::Key(key), false).unwrap();
+        }
+        for _ in 0..3 {
+            pads_move_inner(&mut ui, [0.0; 4], 0.1);
+        }
+        assert!(ui.pads.iter().all(|pad| !pad.touching));
     }
 
     #[test]
@@ -2516,14 +2847,14 @@ mod tests {
         assert_eq!(ui.bind_target, Some(0));
         let changes = apply_gamepad(&mut ui, Button::X, true).expect("the press is ours");
         assert!(changes.is_empty());
-        assert_eq!(ui.markers[0].button, Some(Button::X));
+        assert_eq!(ui.markers[0].button, Some(Binding::Gamepad(Button::X)));
         assert_eq!(ui.bind_target, None);
     }
 
     #[test]
     fn a_bound_button_holds_a_touch_at_the_marker() {
         let mut ui = ui_with_marker(0.25, 0.75);
-        ui.markers[0].button = Some(Button::A);
+        ui.markers[0].button = Some(Binding::Gamepad(Button::A));
         let changes = apply_gamepad(&mut ui, Button::A, true).expect("the press is ours");
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].action, MarkerAction::Down);
@@ -2543,7 +2874,7 @@ mod tests {
     fn an_up_always_follows_its_down_even_if_the_marker_was_deleted() {
         PENDING.lock().unwrap().clear();
         let mut ui = ui_with_marker(0.5, 0.5);
-        ui.markers[0].button = Some(Button::X);
+        ui.markers[0].button = Some(Binding::Gamepad(Button::X));
         let down = apply_gamepad(&mut ui, Button::X, true).expect("the press is ours");
         assert_eq!(down[0].action, MarkerAction::Down);
         // "CLEAR ALL" while the button is still held.
@@ -2559,7 +2890,7 @@ mod tests {
     fn dragging_a_held_marker_queues_a_single_move_with_the_latest_position() {
         PENDING.lock().unwrap().clear();
         let mut ui = ui_with_marker(0.5, 0.5);
-        ui.markers[0].button = Some(Button::B);
+        ui.markers[0].button = Some(Binding::Gamepad(Button::B));
         apply_gamepad(&mut ui, Button::B, true);
         assert!(touch_down_inner_abs(&mut ui, (240.0, 160.0), VIEWPORT));
         assert!(touch_motion_inner_abs(&mut ui, (260.0, 170.0), VIEWPORT));
@@ -2587,13 +2918,43 @@ mod tests {
     }
 
     #[test]
-    fn tapping_an_armed_marker_again_removes_it() {
+    fn escape_binds_to_the_selected_marker() {
+        let mut ui = ui_with_marker(0.5, 0.5);
+        let binding = Binding::Gamepad(Button::A);
+        ui.markers[0].button = Some(binding);
+        tap(&mut ui, (240.0, 160.0), VIEWPORT);
+        let escape = Binding::Key(sdl2::keyboard::Scancode::Escape);
+        assert!(apply_input(&mut ui, escape, true).unwrap().is_empty());
+        assert_eq!(ui.bind_target, None);
+        assert_eq!(ui.markers[0].button, Some(escape));
+        assert_eq!(apply_input(&mut ui, escape, true).unwrap()[0].action, MarkerAction::Down);
+    }
+
+    #[test]
+    fn a_selected_marker_accepts_left_click_and_delete_only_removes_the_selection() {
+        let mut ui = ui_with_marker(0.5, 0.5);
+        ui.markers.push(Marker::new(1, 0.25, 0.25));
+        let left = Binding::Mouse(sdl2::mouse::MouseButton::Left);
+        let delete = Binding::Key(sdl2::keyboard::Scancode::Delete);
+        tap(&mut ui, (240.0, 160.0), VIEWPORT);
+        assert!(apply_input(&mut ui, left, true).unwrap().is_empty());
+        assert_eq!(ui.markers[0].button, Some(left));
+        assert!(apply_input(&mut ui, delete, true).is_none());
+        tap(&mut ui, (240.0, 160.0), VIEWPORT);
+        assert!(apply_input(&mut ui, delete, true).unwrap().is_empty());
+        assert_eq!(ui.markers.len(), 1);
+        assert_eq!(ui.markers[0].id, 1);
+        assert_eq!(ui.bind_target, None);
+    }
+
+    #[test]
+    fn tapping_an_armed_marker_keeps_it_selected() {
         let mut ui = ui_with_marker(0.5, 0.5);
         tap(&mut ui, (240.0, 160.0), VIEWPORT);
         assert_eq!(ui.bind_target, Some(0));
         tap(&mut ui, (240.0, 160.0), VIEWPORT);
-        assert!(ui.markers.is_empty());
-        assert_eq!(ui.bind_target, None);
+        assert_eq!(ui.markers.len(), 1);
+        assert_eq!(ui.bind_target, Some(0));
     }
 
     #[test]
@@ -2751,7 +3112,7 @@ mod tests {
             tap(&mut ui, (240.0, 160.0), VIEWPORT);
             let changes = apply_gamepad(&mut ui, button, true).expect("the press is ours");
             assert!(changes.is_empty(), "{button:?} only bound, did not press");
-            assert_eq!(ui.markers[0].button, Some(button));
+            assert_eq!(ui.markers[0].button, Some(Binding::Gamepad(button)));
             let changes = apply_gamepad(&mut ui, button, true).expect("now it presses");
             assert_eq!(changes.len(), 1);
             assert_eq!(changes[0].action, MarkerAction::Down);
@@ -2917,7 +3278,7 @@ mod tests {
     fn binding_a_dpad_button_takes_the_cross_out_of_the_way() {
         let mut ui = pads_ui();
         let mut marker = Marker::new(0, 0.5, 0.5);
-        marker.button = Some(Button::DPadUp);
+        marker.button = Some(Binding::Gamepad(Button::DPadUp));
         ui.markers.push(marker);
         let changes = press_dpad(&mut ui, &[Button::DPadUp]);
         // The marker presses its own spot; the cross must not press anything.
@@ -3854,7 +4215,7 @@ mod tests {
         // untouched because it is not on that stick any more.
         let mut ui = pads_ui();
         let mut marker = Marker::new(0, 0.5, 0.5);
-        marker.button = Some(Button::LeftStickUp);
+        marker.button = Some(Binding::Gamepad(Button::LeftStickUp));
         ui.markers.push(marker);
         let changes = push_sticks(&mut ui, [0.0, -1.0, 0.0, 0.0]);
         assert!(
@@ -3869,7 +4230,7 @@ mod tests {
         // keeps working.
         let mut ui = pads_ui();
         let mut marker = Marker::new(0, 0.5, 0.5);
-        marker.button = Some(Button::DPadRight);
+        marker.button = Some(Binding::Gamepad(Button::DPadRight));
         ui.markers.push(marker);
         let changes = press_dpad(&mut ui, &[Button::DPadRight]);
         assert!(
@@ -3918,6 +4279,63 @@ mod tests {
         assert_eq!(markers.len(), 1);
         assert!(pads.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mouse_flick_keeps_its_distance_across_the_look_box_edge() {
+        let mut ui = pads_ui();
+        ui.look = true;
+        let delta = (60.0 / 480.0, -12.0 / 320.0);
+        let changes = mouse_look_inner(&mut ui, delta);
+        let mut finger = None;
+        let mut travelled = (0.0f32, 0.0f32);
+        let mut strokes = 0;
+        for change in changes {
+            match change.action {
+                MarkerAction::Down => {
+                    assert!(finger.replace(change.position).is_none());
+                    strokes += 1;
+                }
+                MarkerAction::Move => {
+                    let prev = finger.replace(change.position).unwrap();
+                    travelled.0 += change.position.0 - prev.0;
+                    travelled.1 += change.position.1 - prev.1;
+                }
+                MarkerAction::Up => assert_eq!(finger.take(), Some(change.position)),
+            }
+        }
+        assert_eq!(strokes, 2);
+        assert!(finger.is_some());
+        assert!((travelled.0 - delta.0).abs() < 1e-5);
+        assert!((travelled.1 - delta.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn claimed_dpad_marker_does_not_restart_a_keyboard_cross_swipe() {
+        let mut ui = pads_ui();
+        let mut marker = Marker::new(0, 0.5, 0.5);
+        marker.button = Some(Binding::Gamepad(Button::DPadUp));
+        ui.markers.push(marker);
+        let arrow = Binding::Key(sdl2::keyboard::Scancode::Right);
+        let cross = PAD_FINGER_BASE + 1;
+        let down = apply_input(&mut ui, arrow, true).unwrap();
+        assert!(down.iter().any(|c| c.marker == cross && c.action == MarkerAction::Down));
+        let down = apply_gamepad(&mut ui, Button::DPadUp, true).unwrap();
+        assert!(down.iter().any(|c| c.marker == 0 && c.action == MarkerAction::Down));
+        for _ in 0..8 {
+            let changes = pads_move_inner(&mut ui, [0.0; 4], 0.02);
+            assert!(changes.iter().all(|c| c.marker != cross || c.action == MarkerAction::Move));
+        }
+        assert!(ui.pads[1].touching && ui.pads[1].swipe_elapsed >= CROSS_SWIPE_TIME);
+        let up = apply_gamepad(&mut ui, Button::DPadUp, false).unwrap();
+        assert!(up.iter().any(|c| c.marker == 0 && c.action == MarkerAction::Up));
+        apply_input(&mut ui, arrow, false).unwrap();
+        let mut ups = 0;
+        for _ in 0..12 {
+            ups += pads_move_inner(&mut ui, [0.0; 4], 0.02)
+                .iter().filter(|c| c.marker == cross && c.action == MarkerAction::Up).count();
+        }
+        assert_eq!(ups, 1);
     }
 
     #[test]
@@ -4005,6 +4423,23 @@ mod tests {
         let up = take_pending_change().expect("the camera finger was lifted");
         assert_eq!(up.action, MarkerAction::Up);
         assert_eq!(up.marker, LOOK_FINGER);
+    }
+
+    #[test]
+    fn legacy_camera_shortcuts_do_not_override_f8() {
+        use sdl2::keyboard::Scancode;
+        let mut ui = Ui::new();
+        ui.enabled = true;
+        let (_, look, _) = parse_pads("look;lock,Key-F7").unwrap();
+        ui.look = look;
+        assert!(apply_input(&mut ui, Binding::Key(Scancode::F7), true).is_none());
+        let f8 = Binding::Key(Scancode::F8);
+        assert!(apply_input(&mut ui, f8, true).is_some());
+        assert!(ui.mouse_free);
+        apply_input(&mut ui, f8, false);
+        assert!(ui.mouse_free);
+        apply_input(&mut ui, f8, true);
+        assert!(!ui.mouse_free);
     }
 
     #[test]
@@ -4118,7 +4553,7 @@ mod tests {
         assert!(changes.iter().any(|change| change.action == MarkerAction::Down));
         // ...and its marker can still be tapped and dragged.
         let mut marker = Marker::new(0, 0.5, 0.5);
-        marker.button = Some(Button::X);
+        marker.button = Some(Binding::Gamepad(Button::X));
         ui.markers.push(marker);
         assert!(touch_down_inner_abs(&mut ui, (240.0, 160.0), VIEWPORT));
         assert!(touch_up_inner_abs(&mut ui, (240.0, 160.0), VIEWPORT));
@@ -4170,7 +4605,7 @@ mod tests {
     fn a_disabled_overlay_ignores_touches_and_pad_buttons() {
         let mut ui = ui_with_marker(0.5, 0.5);
         ui.enabled = false;
-        ui.markers[0].button = Some(Button::Y);
+        ui.markers[0].button = Some(Binding::Gamepad(Button::Y));
         assert!(!touch_down_inner_abs(&mut ui, (240.0, 160.0), VIEWPORT));
         assert!(apply_gamepad(&mut ui, Button::Y, true).is_none());
     }

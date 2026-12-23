@@ -853,7 +853,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sdk: ${{ fromJSON(inputs.capture_interface && '["iphoneos","iphonesimulator"]' || '["iphoneos"]') }}
+        sdk: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["iphoneos","iphonesimulator"]' || '["iphoneos"]') }}
     # GitHub's macOS arm64 runners (macos-latest) are short on capacity: the
     # last six trunk runs and three of nine runs on one pull request ended
     # with "The job was not acquired by Runner of type hosted even after
@@ -1074,12 +1074,22 @@ jobs:
           path: dist/HyperHLE-iOS-trollstore-permanent-jit.ipa
           compression-level: 0
 
-      - name: Capture the native iOS host
+      - name: Package simulator app
         if: matrix.sdk == 'iphonesimulator'
+        run: ditto -c -k --keepParent build/host-iphonesimulator/Build/Products/Release-iphonesimulator/HyperHLE.app HyperHLE-iOS-simulator.zip
+
+      - uses: actions/upload-artifact@main
+        if: matrix.sdk == 'iphonesimulator'
+        with:
+          path: HyperHLE-iOS-simulator.zip
+          archive: false
+
+      - name: Capture the native iOS host
+        if: matrix.sdk == 'iphonesimulator' && inputs.capture_interface
         run: bash dev-scripts/interface/ios.sh ui-capture/ios
 
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && matrix.sdk == 'iphonesimulator' }}
+        if: ${{ !cancelled() && matrix.sdk == 'iphonesimulator' && inputs.capture_interface }}
         with:
           name: Native-iOS-screenshots
           path: ui-capture/ios
