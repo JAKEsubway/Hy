@@ -554,10 +554,8 @@ Other options:
 
         WASD slides the Circle touch from the centre to the rim in about
         60 ms and holds it there while the key is down. Cross uses the arrow
-        keys. Camera locks the mouse so moving it turns the view. Select the Lock
-        shortcut beside Camera and press a key, mouse button or gamepad button to
-        set the lock shortcut for this app (default F8). The shortcut toggles
-        capture when Camera is enabled. Switching windows unlocks it.
+        keys. Camera locks the mouse so moving it turns the view. Press F8
+        to unlock or lock the mouse again. Switching windows unlocks it.
 
         Every face button, D-pad direction, shoulder and trigger can be
         bound, and so can each of the eight stick directions: pushing the
