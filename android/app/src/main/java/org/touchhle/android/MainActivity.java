@@ -11,10 +11,14 @@ package org.touchhle.android;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.net.wifi.WifiManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.LocaleList;
 import android.provider.OpenableColumns;
 import android.util.Log;
 
@@ -24,6 +28,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.Locale;
 
 /**
  * A wrapper class over SDLActivity
@@ -91,6 +96,11 @@ public class MainActivity extends SDLActivity {
     // Request codes for system document pickers started by this activity.
     private static final int REQUEST_ADD_IPA = 1;
     private static final int REQUEST_OPEN_APPS_FOLDER = 2;
+    private static final int REQUEST_INSTALL_UNKNOWN_APPS = 3;
+
+    // APK queued for installation while the user grants the "Install unknown
+    // apps" permission on Android 8.0+.
+    private static volatile File pendingInstallApkFile = null;
 
     // =====================================================================
     // Real WebView overlay support (called from Rust via JNI; see
@@ -182,6 +192,66 @@ public class MainActivity extends SDLActivity {
         } catch (Throwable t) {
             Log.e(TAG, "openContentUri tree picker setup failed for " + uriStr, t);
             return -1;
+        }
+    }
+
+    // Launch the Android system package installer for a downloaded update APK
+    // (located inside getExternalFilesDir(null)). Called from Rust via JNI
+    // when the built-in iOS 6 Software Update screen finishes downloading.
+    public static int installApk(final String apkPath) {
+        final android.app.Activity act = mSingleton;
+        if (act == null || apkPath == null || apkPath.isEmpty()) {
+            return -1;
+        }
+        final File apkFile = new File(apkPath);
+        if (!apkFile.exists() || !apkFile.isFile() || apkFile.length() <= 0) {
+            Log.e(TAG, "installApk: missing or empty APK at " + apkPath);
+            return -1;
+        }
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
+                            && !act.getPackageManager().canRequestPackageInstalls()) {
+                        pendingInstallApkFile = apkFile;
+                        Intent permIntent = new Intent(
+                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + act.getPackageName()));
+                        act.startActivityForResult(permIntent, REQUEST_INSTALL_UNKNOWN_APPS);
+                        return;
+                    }
+                    launchApkInstaller(act, apkFile);
+                } catch (Throwable t) {
+                    Log.e(TAG, "installApk failed for " + apkPath, t);
+                }
+            }
+        });
+        return 0;
+    }
+
+    private static void launchApkInstaller(android.app.Activity act, File apkFile) {
+        try {
+            File baseDir = act.getExternalFilesDir(null);
+            Uri uri;
+            if (baseDir != null && apkFile.getCanonicalPath().startsWith(baseDir.getCanonicalPath())) {
+                String rel = apkFile.getCanonicalPath().substring(baseDir.getCanonicalPath().length());
+                while (rel.startsWith("/")) {
+                    rel = rel.substring(1);
+                }
+                String docId = "root/" + rel;
+                uri = android.provider.DocumentsContract.buildDocumentUri(
+                        act.getPackageName() + ".provider", docId);
+            } else {
+                uri = Uri.fromFile(apkFile);
+            }
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            act.startActivity(intent);
+        } catch (Throwable t) {
+            Log.e(TAG, "launchApkInstaller failed for " + apkFile, t);
         }
     }
 
@@ -435,6 +505,43 @@ public class MainActivity extends SDLActivity {
         };
     }
 
+    private static native void setSystemUiLanguage(int code);
+
+    private static int systemLanguageCode() {
+        try {
+            Configuration config = Resources.getSystem().getConfiguration();
+            Locale primary;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                LocaleList locales = config.getLocales();
+                primary = locales.isEmpty() ? null : locales.get(0);
+            } else {
+                primary = config.locale;
+            }
+            String language = primary == null ? "" : primary.getLanguage();
+            if (language.length() != 2) {
+                return 0;
+            }
+            return (language.charAt(0) << 8) | language.charAt(1);
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Couldn't read the Android system language", error);
+            return 0;
+        }
+    }
+
+    @Override
+    protected String[] getArguments() {
+        setSystemUiLanguage(systemLanguageCode());
+        return super.getArguments();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        if (!mBrokenLibraries) {
+            setSystemUiLanguage(systemLanguageCode());
+        }
+    }
+
     @Override
     protected boolean onUnhandledMessage(int message, Object data) {
         if (message == MSG_ADD_IPA) {
@@ -472,6 +579,16 @@ public class MainActivity extends SDLActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_INSTALL_UNKNOWN_APPS) {
+            File pending = pendingInstallApkFile;
+            pendingInstallApkFile = null;
+            if (pending != null && pending.exists()
+                    && (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O
+                        || getPackageManager().canRequestPackageInstalls())) {
+                launchApkInstaller(this, pending);
+            }
+            return;
+        }
         if (requestCode != REQUEST_ADD_IPA || resultCode != Activity.RESULT_OK
                 || data == null || data.getData() == null) {
             return;

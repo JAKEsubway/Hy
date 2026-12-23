@@ -324,6 +324,10 @@ macro_rules! impl_unsupported_gles1_methods {
         ) {
             $crate::log_unimplemented_gles_guest_call!(self, "glTexCoordPointer");
         }
+
+        fn supports_fixed_function(&self) -> bool {
+            false
+        }
     };
 }
 
@@ -456,6 +460,16 @@ pub trait GLES {
     fn is_translator(&self) -> bool {
         false
     }
+    /// Returns `true` if this backend implements the OpenGL ES 1.1
+    /// fixed-function pipeline (`glMatrixMode`, `glColor4f`,
+    /// `glVertexPointer`, ...). The Core Animation compositor and the launch
+    /// image splash screen are written against that API, so a backend that
+    /// stubs it out (the ES 2.0/3.0 ones, via
+    /// `impl_unsupported_gles1_methods!`) silently draws nothing and leaves
+    /// the window black.
+    fn supports_fixed_function(&self) -> bool {
+        true
+    }
     /// Returns `true` if this backend is a real (native) OpenGL ES 1.1 driver,
     /// i.e. one that strictly enforces the ES 1.1 spec and rejects desktop-GL
     /// enums. The desktop GL 2.1 emulation backend (`gles1_on_gl2`) returns
@@ -522,6 +536,10 @@ pub trait GLES {
     }
     /// The current host context can invalidate whole or partial framebuffers.
     fn supports_framebuffer_invalidation(&self) -> bool {
+        self.is_es3()
+    }
+    /// Whether the host has independent read and draw framebuffer bindings.
+    fn supports_separate_framebuffer_bindings(&self) -> bool {
         self.is_es3()
     }
     // Generic state manipulation
@@ -821,6 +839,11 @@ pub trait GLES {
     }
 
     /// `GL_OES_matrix_palette` / `GL_ARB_matrix_palette`.
+    fn supports_matrix_palette(&self) -> bool {
+        false
+    }
+
+    /// Select a matrix in the OpenGL ES matrix palette.
     /// Backends may override this to keep track of the current palette matrix
     /// index; the default just accepts the call.
     unsafe fn CurrentPaletteMatrixOES(&mut self, _matrixpaletteindex: GLuint) {
@@ -1997,16 +2020,14 @@ pub trait GLES {
         )
     }
     unsafe fn GetUniformiv(&mut self, _program: GLuint, _location: GLint, _params: *mut GLint) {
-        gles_unimplemented!(
-            self,
-            "GetUniformiv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
-        )
+        // A genuine ES 1.x backend has no shader objects. Leave output
+        // untouched and diagnose the unsupported call without panicking.
+        log_unimplemented_gles_once!(self, "GetUniformiv requires a shader-capable backend");
     }
     unsafe fn GetUniformfv(&mut self, _program: GLuint, _location: GLint, _params: *mut GLfloat) {
-        gles_unimplemented!(
-            self,
-            "GetUniformfv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
-        )
+        // A genuine ES 1.x backend has no shader objects. Leave output
+        // untouched and diagnose the unsupported call without panicking.
+        log_unimplemented_gles_once!(self, "GetUniformfv requires a shader-capable backend");
     }
     unsafe fn GetAttachedShaders(
         &mut self,
@@ -2015,10 +2036,9 @@ pub trait GLES {
         _count: *mut GLsizei,
         _shaders: *mut GLuint,
     ) {
-        gles_unimplemented!(
-            self,
-            "GetAttachedShaders (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
-        )
+        // A genuine ES 1.x backend has no shader objects. Leave output
+        // untouched and diagnose the unsupported call without panicking.
+        log_unimplemented_gles_once!(self, "GetAttachedShaders requires a shader-capable backend");
     }
     unsafe fn GetShaderSource(
         &mut self,
@@ -3206,11 +3226,25 @@ pub trait GLES {
 
 #[cfg(test)]
 mod tests {
-    use super::GLES;
+    // The stub macro below expands to methods that use the GLES 1.1 types
+    // (GLenum, GLfloat, ...), which the parent module imports.
+    use super::*;
 
     struct UnsupportedPointStateBackend;
 
     impl GLES for UnsupportedPointStateBackend {}
+
+    struct StubbedFixedFunctionBackend;
+
+    impl GLES for StubbedFixedFunctionBackend {
+        crate::impl_unsupported_gles1_methods!();
+    }
+
+    #[test]
+    fn backends_without_es1_methods_report_no_fixed_function() {
+        assert!(UnsupportedPointStateBackend.supports_fixed_function());
+        assert!(!StubbedFixedFunctionBackend.supports_fixed_function());
+    }
 
     #[test]
     fn fixed_function_point_state_is_safe_when_backend_does_not_support_it() {

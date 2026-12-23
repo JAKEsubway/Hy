@@ -677,6 +677,7 @@ pub(super) fn send_event_to_views(env: &mut Environment, window: id, event: id) 
                 release(env, deliver);
             }
             UITouchPhaseCancelled => {
+                super::ui_gesture_recognizer::touches_cancelled(env, view, touches);
                 () = msg![env; view touchesCancelled:touches withEvent:event];
             }
             _ => {}
@@ -858,17 +859,22 @@ fn touchhle_window_has_content(env: &mut Environment, window: id) -> bool {
 }
 
 /// Returns true for a view that cannot itself be a meaningful touch target:
-/// a plain `UIView` (not a `UIControl` or custom subclass) with no subviews,
-/// no gesture recognizers, no layer contents, and a clear background color.
+/// a leaf `UIView` or the emulator's navigation container, with no
+/// gesture recognizers, no layer contents, and a clear background.
 fn touchhle_is_empty_overlay(env: &mut Environment, view: id) -> bool {
     let class: crate::objc::Class = msg![env; view class];
-    if env.objc.get_class_name(class) != "UIView" {
-        return false;
-    }
-    let subviews: id = msg![env; view subviews];
-    let count: NSUInteger = msg![env; subviews count];
-    if count != 0 {
-        return false;
+    match env.objc.get_class_name(class) {
+        "UIView" => {
+            let subviews: id = msg![env; view subviews];
+            let count: NSUInteger = msg![env; subviews count];
+            if count != 0 {
+                return false;
+            }
+        }
+        // The hit-test retry searches the controller's interactive children
+        // first. The transparent wrapper itself has no visible control.
+        "TouchHLENavigationControllerView" => {}
+        _ => return false,
     }
     let recognizers: id = msg![env; view gestureRecognizers];
     if recognizers != nil {
@@ -891,7 +897,8 @@ fn touchhle_is_empty_overlay(env: &mut Environment, view: id) -> bool {
         }
         let cg: crate::frameworks::core_graphics::cg_color::CGColorRef = msg![env; bg_color CGColor];
         if !cg.is_null()
-            && crate::frameworks::core_graphics::cg_color::to_rgba(&env.objc, cg).3 > 0.01
+            && crate::frameworks::core_graphics::cg_color::try_rgba(&env.objc, cg)
+                .is_some_and(|rgba| rgba.3 > 0.01)
         {
             return false;
         }
@@ -1610,7 +1617,7 @@ mod event_dispatch_tests {
         let window_class = subclass(&mut env, "UIWindow", "TouchDispatchWindow");
         let view_class = subclass(&mut env, "UIView", "TouchDispatchView");
         let types = env.mem.alloc_and_write_cstr(b"v@:@");
-        let event_selector = env.objc.lookup_selector("sendEvent:").unwrap();
+        let event_selector = env.objc.lookup_selector_or_register("sendEvent:", &mut env.mem);
         let imp = env.dyld.create_guest_function(
             &mut env.mem,
             "[test application event]",
@@ -1648,7 +1655,7 @@ mod event_dispatch_tests {
             "touchesMoved:withEvent:",
             "touchesEnded:withEvent:",
         ] {
-            let selector = env.objc.lookup_selector(name).unwrap();
+            let selector = env.objc.lookup_selector_or_register(name, &mut env.mem);
             assert!(class_addMethod(
                 &mut env,
                 view_class,

@@ -155,6 +155,40 @@ fn deliver_kvo_notification(
     release(env, change_dict);
 }
 
+fn make_perform_selector_timer(
+    env: &mut Environment,
+    receiver: id,
+    selector: SEL,
+    argument: id,
+    delay: NSTimeInterval,
+) -> id {
+    let selector_name = selector.as_str(&env.mem).to_owned();
+    let sel_key = get_static_str(env, "SEL");
+    let sel_str = from_rust_string(env, selector_name);
+    let arg_key = get_static_str(env, "arg");
+    let user_info = dict_from_keys_and_objects(env, &[(sel_key, sel_str), (arg_key, argument)]);
+    let fire_selector = env
+        .objc
+        .lookup_selector_or_register("_touchHLE_timerFireMethod:", &mut env.mem);
+    let timer: id = msg_class![env;
+        NSTimer timerWithTimeInterval:delay
+                               target:receiver
+                             selector:fire_selector
+                             userInfo:user_info
+                              repeats:false
+    ];
+    release(env, user_info);
+    release(env, sel_str);
+    // A zero-delay selector is ready on the next run-loop pass. NSTimer
+    // clamps its interval to 0.1 ms, so set the fire date independently.
+    // https://developer.apple.com/documentation/objectivec/nsobject/perform(_:with:afterdelay:)
+    if delay <= 0.0 {
+        let now: id = msg_class![env; NSDate date];
+        () = msg![env; timer setFireDate:now];
+    }
+    timer
+}
+
 fn perform_selector_on_thread(
     env: &mut Environment,
     receiver: id,
@@ -192,21 +226,7 @@ fn perform_selector_on_thread(
         return;
     }
 
-    let sel_key: id = get_static_str(env, "SEL");
-    let sel_str = from_rust_string(env, selector_name);
-    let arg_key: id = get_static_str(env, "arg");
-    let user_info = dict_from_keys_and_objects(env, &[(sel_key, sel_str), (arg_key, argument)]);
-    let fire_selector = env
-        .objc
-        .lookup_selector("_touchHLE_timerFireMethod:")
-        .unwrap();
-    let timer: id = msg_class![env;
-        NSTimer timerWithTimeInterval:(0.0 as NSTimeInterval)
-                               target:receiver
-                             selector:fire_selector
-                             userInfo:user_info
-                              repeats:false
-    ];
+    let timer = make_perform_selector_timer(env, receiver, selector, argument, 0.0);
 
     let semaphore = if wait_until_done {
         Some(host_create_semaphore(env, 0))
@@ -354,7 +374,26 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 + (())release {
 }
-+ (())autorelease {
++ (id)autorelease {
+    this
+}
+
+// Classes are permanent objects that retain their identity when copied.
+// https://github.com/apple-oss-distributions/objc4/blob/fb265098298302243cd7eeaa1f63f0ba7786dd9a/runtime/NSObject.mm
++ (id)copy {
+    this
+}
+
++ (id)copyWithZone:(NSZonePtr)_zone {
+    this
+}
+
++ (id)mutableCopy {
+    this
+}
+
++ (id)mutableCopyWithZone:(NSZonePtr)_zone {
+    this
 }
 
 + (())layoutSubviews {
@@ -820,19 +859,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())performSelector:(SEL)sel withObject:(id)arg afterDelay:(NSTimeInterval)delay {
     log_dbg!("performSelector:{} withObject:{:?} afterDelay:{}", sel.as_str(&env.mem), arg, delay);
-    let sel_key: id = get_static_str(env, "SEL");
-    let sel_str = from_rust_string(env, sel.as_str(&env.mem).to_string());
-    let arg_key: id = get_static_str(env, "arg");
-    let dict = dict_from_keys_and_objects(env, &[(sel_key, sel_str), (arg_key, arg)]);
-
-    let selector = env.objc.lookup_selector("_touchHLE_timerFireMethod:").unwrap();
-    let timer:id = msg_class![env;
-        NSTimer timerWithTimeInterval:delay
-                               target:this
-                             selector:selector
-                             userInfo:dict
-                              repeats:false
-    ];
+    let timer = make_perform_selector_timer(env, this, sel, arg, delay);
     let run_loop: id = msg_class![env; NSRunLoop mainRunLoop];
     let mode: id = get_static_str(env, NSDefaultRunLoopMode);
     () = msg![env; run_loop addTimer:timer forMode:mode];
@@ -858,25 +885,8 @@ pub const CLASSES: ClassExports = objc_classes! {
                     waitUntilDone:(bool)wait {
     let sel_name = sel.as_str(&env.mem);
 
-    // Video playback selectors: instead of silently dropping these, we
-    // forward them to the object so that MPMoviePlayerController's play/stop
-    // implementations run and post the required notifications (e.g.
-    // MPMoviePlayerPlaybackDidFinishNotification). This allows apps that
-    // start video playback from a background thread to have their
-    // completion handlers fire correctly.
-    if sel_name == "play" || sel_name == "startMovie:" || sel_name == "stopMovie:" || sel_name == "stopMovie" || sel_name == "moviePlayerInit:" || sel_name == "loadMovie:" {
-        log_dbg!(
-            "performSelectorOnMainThread:SEL({}) — forwarding video selector to object {:?}",
-            sel_name, this
-        );
-        if sel_name.ends_with(':') {
-            () = msg_send(env, (this, sel, arg));
-        } else {
-            () = msg_send(env, (this, sel));
-        }
-        return;
-    }
-
+    // Movie selectors also create UIKit objects and autorelease pools.
+    // Only a synchronous call already on the main thread can run inline.
     if env.current_thread == 0 && wait {
         if sel_name.ends_with(':') {
             () = msg_send(env, (this, sel, arg));
@@ -886,16 +896,20 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
+    // Compare by the already-decoded selector name: `sel_name` borrows
+    // `env.mem`, so the register-on-demand lookup cannot be used here, and
+    // `lookup_selector(...).unwrap()` would panic with "Unknown selector"
+    // when the binary never references these methods.
     if env.bundle.bundle_identifier().starts_with("com.gameloft.Ferrari") && wait
-        && (sel == env.objc.lookup_selector("initTextInput:").unwrap() ||
-           sel == env.objc.lookup_selector("removeTextField:").unwrap()) {
+        && (sel_name == "initTextInput:" ||
+           sel_name == "removeTextField:") {
             log!("Applying game-specific hack for Ferrari GT: performing performSelectorOnMainThread:SEL({}) waitUntilDone:true on thread {}", sel_name, env.current_thread);
             () = msg_send(env, (this, sel, arg));
             return;
         }
 
     if env.bundle.bundle_identifier().starts_with("com.gameloft.HOS2") && wait
-        && (sel == env.objc.lookup_selector("sendGameInfo").unwrap() || sel == env.objc.lookup_selector("setStatusBar:").unwrap()) {
+        && (sel_name == "sendGameInfo" || sel_name == "setStatusBar:") {
             log!("Applying game-specific hack for HOS2: performing performSelectorOnMainThread:SEL({}) waitUntilDone:true on thread {}", sel_name, env.current_thread);
             if sel_name.ends_with(':') {
                 () = msg_send(env, (this, sel, arg));
@@ -923,19 +937,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             sel_name_owned, env.current_thread
         );
 
-        let sel_key: id = get_static_str(env, "SEL");
-        let sel_str = from_rust_string(env, sel_name_owned);
-        let arg_key: id = get_static_str(env, "arg");
-        let dict = dict_from_keys_and_objects(env, &[(sel_key, sel_str), (arg_key, arg)]);
-
-        let fire_selector = env.objc.lookup_selector("_touchHLE_timerFireMethod:").unwrap();
-        let timer: id = msg_class![env;
-            NSTimer timerWithTimeInterval:(0.0 as NSTimeInterval)
-                                   target:this
-                                 selector:fire_selector
-                                 userInfo:dict
-                                  repeats:false
-        ];
+        let timer = make_perform_selector_timer(env, this, sel, arg, 0.0);
 
         let sem = host_create_semaphore(env, 0);
         SYNC_PERFORM_SEMAPHORES
@@ -995,7 +997,9 @@ pub const CLASSES: ClassExports = objc_classes! {
                 .borrow::<crate::frameworks::foundation::ns_timer::NSTimerHostObject>(which);
             (host.target, host.selector, host.repeats, host.due_by.is_some())
         };
-        let fire_sel = env.objc.lookup_selector("_touchHLE_timerFireMethod:").unwrap();
+        let fire_sel = env
+            .objc
+            .lookup_selector_or_register("_touchHLE_timerFireMethod:", &mut env.mem);
         if t_valid && t_target != nil && !t_selector.is_null() && t_selector != fire_sel {
             log_dbg!(
                 "_touchHLE_timerFireMethod: timer {:?} has no userInfo selector; \

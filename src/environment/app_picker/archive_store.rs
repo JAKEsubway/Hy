@@ -601,7 +601,9 @@ fn tab_glyph(env: &mut Environment, glyph: StoreGlyph, selected: bool) -> id {
                 StoreGlyph::Catalog => box_at(3.0, 3.0, 9.0, 9.0).min(box_at(14.0, 3.0, 9.0, 9.0))
                     .min(box_at(3.0, 14.0, 9.0, 9.0)).min(box_at(14.0, 14.0, 9.0, 9.0)),
                 StoreGlyph::Downloads => {
-                    let arrow = (12.0 - y).max(((x - 13.0).abs() + y - 20.0) * 0.7071);
+                    let arrow = (12.0 - y).max(
+                        ((x - 13.0).abs() + y - 20.0) * std::f32::consts::FRAC_1_SQRT_2,
+                    );
                     box_at(10.0, 2.0, 6.0, 12.0).min(arrow).min(box_at(3.0, 21.0, 20.0, 3.0))
                 }
             };
@@ -1198,7 +1200,7 @@ fn build_store_views(
     () = msg![env; scroll_view setClipsToBounds:true];
     () = msg![env; scroll_view setShowsHorizontalScrollIndicator:false];
     () = msg![env; root addSubview:scroll_view];
-    let tap_selector = env.objc.lookup_selector("archiveStoreTap:").unwrap();
+    let tap_selector = env.objc.lookup_selector_or_register("archiveStoreTap:", &mut env.mem);
     let tap: id = msg_class![env; UITapGestureRecognizer alloc];
     let tap: id = msg![env; tap initWithTarget:delegate action:tap_selector];
     () = msg![env; tap setCancelsTouchesInView:false];
@@ -1346,7 +1348,7 @@ fn make_button(
     () = msg![env; label setFont:font];
     let layer: id = msg![env; button layer];
     () = msg![env; layer setCornerRadius:(7.0 as CGFloat)];
-    let selector = env.objc.lookup_selector(action).unwrap();
+    let selector = env.objc.lookup_selector_or_register(action, &mut env.mem);
     () = msg![env; button addTarget:delegate
                               action:selector
                     forControlEvents:UIControlEventTouchUpInside];

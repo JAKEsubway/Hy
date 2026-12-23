@@ -19,7 +19,7 @@ These rules come from the repo owner. They apply to every agent and every enviro
 These rules come from bugs that reached trunk. They apply to every agent and environment.
 
 1. **Run the full test suite.** Run it in CI, or locally if your environment is strong enough (see the owner's rules above). TestApp needs LLVM 12 in `tests/llvm` and the common-3.0 SDK in `tests/common-3.0.sdk`; the macOS job in `.github/workflows/HyperHLE_release.yml` shows where to get them. Run `cargo test` with `test_app` and check the result before you consider a PR done (CI is the final check). If CI cannot run TestApp, write "TestApp not run" in the PR. Never delete, skip or weaken a failing test or CI step to get a green run: fix the cause, or leave it failing and report it.
-2. **Do not change shared behavior for one game.** A change that affects every app must match real iOS. If one game needs different behavior, add a general option in `src/options.rs` and enable it for that bundle ID in `touchHLE_default_options.txt`. Do not add new `bundle_identifier()` checks in code.
+2. **Do not change shared behavior for one game.** A change that affects every app must match real iOS. If one game needs different behavior, add a general option in `src/options.rs` and enable it for that bundle ID in `HyperHLE_default_options.txt`. Do not add new `bundle_identifier()` checks in code.
 3. **When a game crashes, find and fix the root cause first.**
    - Investigate the last emulated API calls, loader, CPU, memory, audio or graphics state against Apple's documentation before considering any fallback.
    - If the emulator is wrong, fix the underlying API or subsystem and add a regression test (`TestApp` where possible, otherwise a Rust unit test).
@@ -27,6 +27,55 @@ These rules come from bugs that reached trunk. They apply to every agent and env
    - GUI compatibility fallbacks (such as surviving legacy DRM/anti-tamper `exit()`/`abort()` checks or ignoring unhandled `SIGPIPE` from old ad SDKs) must remain scoped to non-headless sessions and must never replace fixing an actual HLE bug.
 4. **Match iOS and cite the source.** Before you implement or change an API, check Apple's documentation (old references are on web.archive.org) and touchHLE. Link the source in the commit message or the test.
 5. **Search before adding.** Before you add a class, method, function or constant, search for an existing one. The `no_duplicate_*` tests fail on duplicates.
+
+## Agent working notes (from past sessions)
+
+Practical knowledge for agents starting work on the emulator, learned the
+hard way. These do not override the owner's rules above.
+
+1. **Restricted sandbox means CI-only.** If your sandbox has no Rust
+   toolchain, few cores/RAM, or can only reach a few hosts, do not try to
+   build locally: push the branch and do everything (build, `cargo test`,
+   game runs, screenshots) in GitHub Actions. Poll with
+   `gh run view <id> --json status,conclusion,jobs`; a full diagnostic run
+   takes roughly 10–20 minutes.
+2. **Fetching CI results from a restricted sandbox.** `gh run download` and
+   `gh run view --log` fail (EOF) when the Actions artifact/log hosts are
+   unreachable from your network. Workaround: add a *temporary* step to the
+   diagnostic workflow that commits trimmed logs/screenshots back to the
+   branch with a `[skip ci]` message (which prevents a retrigger loop), then
+   `git pull`. That step needs `contents: write`. Revert the step and the
+   permission, and delete the scratch directories (`*-results/`,
+   `*-shots/`), before the PR is merged — scratch must never reach trunk.
+3. **Per-game diagnostic workflows are the convention.** See the existing
+   `*-diagnostic.yml` files in `.github/workflows/`: build the emulator,
+   download the game on the runner, run it (headless + virtual display),
+   run unit tests, run the full `cargo test` incl. TestApp, and upload
+   logs/screenshots with `upload-artifact`. Note their
+   `concurrency.cancel-in-progress`: pushing again cancels the run you are
+   waiting for, so do not stack pushes.
+4. **Code search specifics.** Old `gh` versions (e.g. 2.23) have no
+   `gh search code` subcommand; use `gh api 'search/code?q=...'` instead.
+   Upstream touchHLE for code search is `repo:touchHLE/touchHLE` — the
+   `hikari-no-yume/touchHLE` path returns zero hits.
+5. **Mobile launches go through their own workflows.** `android-emulator-launch.yml`
+   builds an x86_64 APK and drives it with `adb` in an Android emulator;
+   `ios-launch.yml` builds the simulator app, installs it in a booted simulator
+   and launches it. Both put a game in the app library and set
+   `HyperHLE_auto_launch.txt` (or `HYPERHLE_AUTO_LAUNCH`), which makes the picker
+   start that game without a tap. The Android APK is a device build, so it can
+   only run in an emulator, never on the host; `HYPERHLE_ANDROID_ABIS=x86_64`
+   *replaces* the ABI list, so that build does not also need the arm64 target.
+6. **Screenshots are the proof of progress.** Drive the game with
+   `dev-scripts/ai-tap-sequence.py --step "WAIT:X,Y"` (X/Y are fractions of
+   the window; `-` takes a screenshot without tapping) and read the
+   `step*.png`/`final.png` frames. FPS lines and "still alive" timeouts only
+   prove the emulator runs — they never prove the game reached its menu or
+   gameplay. Screenshots belong in workflow artifacts, not in the repo.
+7. **Style gates.** `//` comment lines wrap at 80 columns (lines containing
+   URLs are exempt), code at rustfmt's default 100.
+   `dev-scripts/lint.sh` enforces the comment check plus
+   `cargo clippy -- --deny warnings` and `cargo doc`.
 
 ## Cursor Cloud specific instructions
 
